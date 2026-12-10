@@ -29,6 +29,24 @@ dist/
 .coverage
 htmlcov/
 
+# SQLite databases and temporary database files
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+
+# Temporary uploads and test artifacts
+uploads/
+test_data/
+tmp/
+temp/
+
 # OS and editor files
 .DS_Store
 Thumbs.db

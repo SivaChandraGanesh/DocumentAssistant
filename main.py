@@ -1,21 +1,32 @@
-"""DocumentAssistant FastAPI application (Checkpoint 2).
+"""DocumentAssistant FastAPI application (Checkpoint 3).
 
-Provides an in-memory API for checking service health, creating documents from
-JSON payloads, uploading validated .txt and .md files, and retrieving stored
-documents by their generated IDs.
+Provides a SQLite-backed API for checking service health, creating documents
+from JSON payloads, uploading validated .txt, .md, and .pdf files, listing
+stored document metadata, and retrieving full documents by ID.
 """
 
+from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
-from extract import UnsupportedFileType, extract_text
+import db
+from extract import PDFExtractionError, UnsupportedFileType, extract_text
 
 MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB upload limit
 
-app = FastAPI(title="DocumentAssistant")
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """Initialize SQLite storage when the FastAPI application starts."""
+    db.init_db()
+    yield
+
+
+app = FastAPI(title="DocumentAssistant", lifespan=lifespan)
 
 
 class DocumentIn(BaseModel):
@@ -23,10 +34,6 @@ class DocumentIn(BaseModel):
 
     title: str
     text: str
-
-
-# In-memory dictionary mapping each generated doc_id to its title and text.
-documents: dict[str, dict[str, str]] = {}
 
 
 @app.get("/health")
@@ -37,18 +44,20 @@ def health_check() -> dict[str, str]:
 
 @app.post("/documents", status_code=status.HTTP_201_CREATED)
 def create_document(document: DocumentIn) -> dict[str, str]:
-    """Store a document from JSON in memory and return its generated unique ID."""
+    """Persist a JSON document in SQLite and return its generated unique ID."""
     doc_id = uuid4().hex
-    documents[doc_id] = {
-        "title": document.title,
-        "text": document.text,
-    }
+    db.save_document(
+        doc_id=doc_id,
+        title=document.title,
+        text=document.text,
+        filename=None,
+    )
     return {"doc_id": doc_id}
 
 
 @app.post("/documents/upload", status_code=status.HTTP_201_CREATED)
 async def upload_document(file: UploadFile = File(...)) -> dict[str, str | int]:
-    """Validate and store an uploaded .txt or .md document in memory."""
+    """Validate, extract text from, and store an uploaded .txt, .md, or .pdf file."""
     safe_filename = Path(file.filename or "").name
     if not safe_filename:
         await file.close()
@@ -77,10 +86,15 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, str | int]:
         )
 
     try:
-        text = extract_text(safe_filename, data)
+        text = await run_in_threadpool(extract_text, safe_filename, data)
     except UnsupportedFileType as exc:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=str(exc),
+        ) from exc
+    except PDFExtractionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
     except UnicodeDecodeError as exc:
@@ -90,27 +104,36 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, str | int]:
         ) from exc
 
     doc_id = uuid4().hex
-    documents[doc_id] = {
-        "title": safe_filename,
-        "text": text,
-    }
+    await run_in_threadpool(
+        db.save_document,
+        doc_id=doc_id,
+        title=safe_filename,
+        text=text,
+        filename=safe_filename,
+    )
     return {
         "doc_id": doc_id,
         "character_count": len(text),
     }
 
 
+@app.get("/documents")
+def list_all_documents() -> list[dict[str, str]]:
+    """Return document metadata (doc_id, title, created_at) without full text."""
+    return db.list_documents()
+
+
 @app.get("/documents/{doc_id}")
 def get_document(doc_id: str) -> dict[str, str]:
     """Retrieve a stored document by ID or raise 404 if it does not exist."""
-    document = documents.get(doc_id)
+    document = db.get_document(doc_id)
     if document is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Document with ID '{doc_id}' was not found.",
         )
     return {
-        "doc_id": doc_id,
-        "title": document["title"],
-        "text": document["text"],
+        "doc_id": str(document["doc_id"]),
+        "title": str(document["title"]),
+        "text": str(document["text"]),
     }
