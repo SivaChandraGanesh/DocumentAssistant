@@ -1,8 +1,9 @@
-"""DocumentAssistant FastAPI application (Checkpoint 3).
+"""DocumentAssistant FastAPI application (Checkpoint 4).
 
 Provides a SQLite-backed API for checking service health, creating documents
-from JSON payloads, uploading validated .txt, .md, and .pdf files, listing
-stored document metadata, and retrieving full documents by ID.
+from JSON payloads, uploading validated .txt, .md, and .pdf files, chunking
+document text automatically, listing metadata, and retrieving documents or
+their ordered chunks.
 """
 
 from contextlib import asynccontextmanager
@@ -13,6 +14,7 @@ from fastapi import FastAPI, File, HTTPException, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
+from chunking import chunk_text
 import db
 from extract import PDFExtractionError, UnsupportedFileType, extract_text
 
@@ -21,7 +23,7 @@ MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB upload limit
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """Initialize SQLite storage when the FastAPI application starts."""
+    """Initialize SQLite storage and backfill chunks when the app starts."""
     db.init_db()
     yield
 
@@ -44,20 +46,22 @@ def health_check() -> dict[str, str]:
 
 @app.post("/documents", status_code=status.HTTP_201_CREATED)
 def create_document(document: DocumentIn) -> dict[str, str]:
-    """Persist a JSON document in SQLite and return its generated unique ID."""
+    """Persist a JSON document and its chunks atomically and return its ID."""
     doc_id = uuid4().hex
+    chunks = chunk_text(document.text)
     db.save_document(
         doc_id=doc_id,
         title=document.title,
         text=document.text,
         filename=None,
+        chunks=chunks,
     )
     return {"doc_id": doc_id}
 
 
 @app.post("/documents/upload", status_code=status.HTTP_201_CREATED)
 async def upload_document(file: UploadFile = File(...)) -> dict[str, str | int]:
-    """Validate, extract text from, and store an uploaded .txt, .md, or .pdf file."""
+    """Validate, extract text, chunk, and store an uploaded .txt, .md, or .pdf file."""
     safe_filename = Path(file.filename or "").name
     if not safe_filename:
         await file.close()
@@ -104,12 +108,14 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, str | int]:
         ) from exc
 
     doc_id = uuid4().hex
+    chunks = await run_in_threadpool(chunk_text, text)
     await run_in_threadpool(
         db.save_document,
         doc_id=doc_id,
         title=safe_filename,
         text=text,
         filename=safe_filename,
+        chunks=chunks,
     )
     return {
         "doc_id": doc_id,
@@ -137,3 +143,15 @@ def get_document(doc_id: str) -> dict[str, str]:
         "title": str(document["title"]),
         "text": str(document["text"]),
     }
+
+
+@app.get("/documents/{doc_id}/chunks")
+def get_document_chunks(doc_id: str) -> list[dict[str, str | int]]:
+    """Return all chunks for a stored document ordered by ascending chunk_index."""
+    document = db.get_document(doc_id)
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document with ID '{doc_id}' was not found.",
+        )
+    return db.get_document_chunks(doc_id)
