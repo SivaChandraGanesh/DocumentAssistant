@@ -1,9 +1,9 @@
-"""DocumentAssistant FastAPI application (Checkpoint 4).
+"""DocumentAssistant FastAPI application (Checkpoint 5).
 
 Provides a SQLite-backed API for checking service health, creating documents
 from JSON payloads, uploading validated .txt, .md, and .pdf files, chunking
-document text automatically, listing metadata, and retrieving documents or
-their ordered chunks.
+and embedding document text automatically, listing metadata, retrieving
+documents or chunks, and running semantic vector search.
 """
 
 from contextlib import asynccontextmanager
@@ -12,18 +12,20 @@ from uuid import uuid4
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from chunking import chunk_text
 import db
+import embeddings
 from extract import PDFExtractionError, UnsupportedFileType, extract_text
+import search
 
 MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB upload limit
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """Initialize SQLite storage and backfill chunks when the app starts."""
+    """Initialize SQLite storage and backfill missing chunks/embeddings."""
     db.init_db()
     yield
 
@@ -38,6 +40,21 @@ class DocumentIn(BaseModel):
     text: str
 
 
+class SearchRequest(BaseModel):
+    """Request payload schema for semantic search over indexed chunks."""
+
+    question: str
+    k: int = Field(default=search.DEFAULT_TOP_K, ge=1, le=search.MAX_SEARCH_K)
+
+    @field_validator("question")
+    @classmethod
+    def question_must_not_be_blank(cls, value: str) -> str:
+        """Reject empty or whitespace-only search queries."""
+        if not value.strip():
+            raise ValueError("Question must not be empty or whitespace.")
+        return value
+
+
 @app.get("/health")
 def health_check() -> dict[str, str]:
     """Return service health status."""
@@ -46,22 +63,36 @@ def health_check() -> dict[str, str]:
 
 @app.post("/documents", status_code=status.HTTP_201_CREATED)
 def create_document(document: DocumentIn) -> dict[str, str]:
-    """Persist a JSON document and its chunks atomically and return its ID."""
+    """Persist a JSON document, its chunks, and embeddings atomically."""
     doc_id = uuid4().hex
     chunks = chunk_text(document.text)
+    try:
+        chunk_vectors = (
+            embeddings.embed_texts([str(chunk["text"]) for chunk in chunks])
+            if chunks
+            else []
+        )
+    except embeddings.EmbeddingError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
     db.save_document(
         doc_id=doc_id,
         title=document.title,
         text=document.text,
         filename=None,
         chunks=chunks,
+        chunk_embeddings=chunk_vectors,
+        embedding_model=embeddings.MODEL_NAME,
     )
     return {"doc_id": doc_id}
 
 
 @app.post("/documents/upload", status_code=status.HTTP_201_CREATED)
 async def upload_document(file: UploadFile = File(...)) -> dict[str, str | int]:
-    """Validate, extract text, chunk, and store an uploaded .txt, .md, or .pdf file."""
+    """Validate, extract text, chunk, embed, and store an uploaded document."""
     safe_filename = Path(file.filename or "").name
     if not safe_filename:
         await file.close()
@@ -109,6 +140,21 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, str | int]:
 
     doc_id = uuid4().hex
     chunks = await run_in_threadpool(chunk_text, text)
+    try:
+        chunk_vectors = (
+            await run_in_threadpool(
+                embeddings.embed_texts,
+                [str(chunk["text"]) for chunk in chunks],
+            )
+            if chunks
+            else []
+        )
+    except embeddings.EmbeddingError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
     await run_in_threadpool(
         db.save_document,
         doc_id=doc_id,
@@ -116,6 +162,8 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, str | int]:
         text=text,
         filename=safe_filename,
         chunks=chunks,
+        chunk_embeddings=chunk_vectors,
+        embedding_model=embeddings.MODEL_NAME,
     )
     return {
         "doc_id": doc_id,
@@ -155,3 +203,28 @@ def get_document_chunks(doc_id: str) -> list[dict[str, str | int]]:
             detail=f"Document with ID '{doc_id}' was not found.",
         )
     return db.get_document_chunks(doc_id)
+
+
+@app.post("/search")
+def search_documents(
+    payload: SearchRequest,
+) -> dict[str, list[dict[str, str | int | float]]]:
+    """Search stored document chunks semantically by cosine similarity."""
+    try:
+        results = search.search(question=payload.question, k=payload.k)
+    except embeddings.EmbeddingError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Semantic search failed due to an internal indexing error.",
+        ) from exc
+    return {"results": results}
