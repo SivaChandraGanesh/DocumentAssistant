@@ -1,19 +1,20 @@
 # DocumentAssistant
 
-A beginner-friendly FastAPI backend for ingesting documents, extracting text, chunking, persisting embeddings in SQLite, indexing vectors in persistent ChromaDB, and running semantic chunk search with optional document filtering.
+A beginner-friendly, fully local Retrieval-Augmented Generation (RAG) backend built with FastAPI, SQLite, Sentence Transformers, ChromaDB, and Ollama. Upload `.txt`, `.md`, or text-based `.pdf` documents, search semantically across chunks, and ask grounded questions with traceable source citations—without any paid API keys.
 
 ## Features Implemented
 
 - **Health Check (`GET /health`)**: Service readiness endpoint.
-- **JSON & Multipart File Ingestion (`POST /documents`, `POST /documents/upload`)**: Accepts JSON text or validated `.txt`, `.md` (UTF-8), and text-based `.pdf` files up to `5 MB` using bounded async reads (`5 MB + 1`), extracts text cleanly, chunks, embeds, stores in SQLite, and indexes into ChromaDB.
-- **Authoritative SQLite Storage (`db.py`)**: Stores documents, chunks, 384-D JSON embeddings, and a durable `chroma_indexed` sync flag in `data/documents.db` using native `sqlite3` and parameterized SQL (`?` placeholders) with `PRAGMA foreign_keys = ON`.
-- **Persistent ChromaDB Vector Index (`vector_store.py`)**: Stores derived vectors in a local persistent ChromaDB collection named `chunks` configured with cosine distance (`"hnsw:space": "cosine"`) under `data/chroma`, reusing explicit `all-MiniLM-L6-v2` embeddings.
+- **Document Ingestion (`POST /documents`, `POST /documents/upload`)**: Creates documents from JSON or validates `.txt`, `.md` (UTF-8), and text-based `.pdf` uploads up to `5 MB` via bounded async reads (`5 MB + 1`), extracts text, chunks, embeds, saves to SQLite, and indexes into ChromaDB.
+- **Authoritative SQLite Storage (`db.py`)**: Stores documents, chunks, 384-D JSON embeddings, and a durable `chroma_indexed` flag in `data/documents.db` using native `sqlite3`, parameterized SQL (`?` placeholders), and `PRAGMA foreign_keys = ON`.
 - **Sliding-Window Chunking (`chunking.py`)**: Splits document text into overlapping chunks (default `1000` characters, `200` overlap, step `800`) preserving exact `start_char` and `end_char` offsets.
-- **Local CPU Embeddings (`embeddings.py`)**: Lazily loads and caches `sentence-transformers/all-MiniLM-L6-v2` (384-dimensional normalized vectors) on CPU with batch size `32` and zero paid API keys.
-- **Semantic Search & Document Filtering (`search.py` / `POST /search`)**: Queries ChromaDB for top-`k` semantically nearest chunks across all documents or restricted to a single `doc_id` using ChromaDB metadata filtering (`where={"doc_id": ...}`).
-- **Automatic Migration, Backfill & Recovery**: Safely migrates older SQLite schemas on startup, backfills missing chunks/embeddings, syncs pending ChromaDB entries, and automatically rebuilds `data/chroma` from SQLite if the vector directory is deleted.
+- **Local CPU Embeddings (`embeddings.py`)**: Lazily caches `sentence-transformers/all-MiniLM-L6-v2` (384-dimensional normalized vectors) on CPU with batch size `32`.
+- **Persistent ChromaDB Vector Index (`vector_store.py`)**: Stores chunk IDs (`{doc_id}_{chunk_index}`), text, 384-D vectors, and metadata in a persistent `chunks` collection (`data/chroma`, cosine distance).
+- **Semantic Search (`search.py` / `POST /search`)**: Queries ChromaDB for top-`k` relevant chunks globally or restricted to one `doc_id` via metadata filtering.
+- **RAG Question Answering (`rag.py`, `llm.py` / `POST /ask`)**: Retrieves top-`5` chunks, deduplicates redundant overlapping passages, constructs a numbered prompt with grounding and prompt-injection rules, calls local Ollama (`qwen2.5:1.5b`, `temperature=0.0`), validates every inline `[n]` citation (with one bounded retry), and returns verifiable source metadata.
+- **Automatic Migration, Backfill & Recovery**: Upgrades legacy SQLite schemas on startup, backfills missing chunks and embeddings, syncs pending ChromaDB entries, and automatically rebuilds `data/chroma` from SQLite if deleted.
 
-## Architecture: SQLite vs ChromaDB Responsibilities
+## System Architecture
 
 ```text
 DocumentAssistant/
@@ -23,25 +24,25 @@ DocumentAssistant/
 ├── embeddings.py    # Lazy-loaded CPU SentenceTransformer (all-MiniLM-L6-v2, 384-D)
 ├── db.py            # Authoritative SQLite store (documents, chunks, embeddings, chroma_indexed)
 ├── vector_store.py  # Derived persistent ChromaDB collection ('chunks', cosine distance)
-├── search.py        # ChromaDB semantic search + optional doc_id filter + NumPy math utility
-└── tests/           # Pytest unit and integration suites (39 tests)
+├── search.py        # ChromaDB semantic retrieval + optional doc_id filter + cosine math helper
+├── llm.py           # Local Ollama HTTP client (/api/generate, temperature=0.0, timeouts)
+├── rag.py           # Numbered grounding prompt, overlap dedup, citation validation, answer()
+└── tests/           # Pytest unit and integration suites
 ```
 
-- **SQLite (`data/documents.db`)** is the authoritative source of truth for all documents, chunks, raw embeddings, and sync state (`chroma_indexed`).
-- **ChromaDB (`data/chroma`)** is the derived persistent vector index holding chunk IDs (`{doc_id}_{chunk_index}`), chunk text, 384-D embeddings, and metadata (`doc_id`, `chunk_index`, `title`, `start_char`, `end_char`).
-
-## Tech Stack
+## Technology Stack
 
 - **Language**: Python 3.11+
-- **Web Framework & Server**: FastAPI, Uvicorn, Pydantic, `python-multipart`
-- **Document Extraction**: `pypdf`
-- **Relational & Vector Storage**: Built-in `sqlite3`, `chromadb`
+- **API & Validation**: FastAPI, Uvicorn, Pydantic, `python-multipart`
+- **Extraction**: `pypdf`
+- **Storage & Vector DB**: Built-in `sqlite3`, `chromadb`
 - **Embeddings & Math**: `sentence-transformers` (`all-MiniLM-L6-v2`), PyTorch (CPU), NumPy
+- **Local LLM Runtime**: Ollama (`qwen2.5:1.5b` default)
 - **Testing**: Pytest, `httpx` (`TestClient`)
 
-## Installation & Virtual Environment Setup (Windows PowerShell)
+## Installation & Execution (Windows PowerShell)
 
-1. Clone the repository and enter the workspace:
+1. Clone the repository and enter the folder:
 
 ```powershell
 git clone https://github.com/SivaChandraGanesh/DocumentAssistant.git
@@ -55,9 +56,9 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
 
-If PowerShell blocks activation scripts, run `.\.venv\Scripts\python.exe` directly.
+If PowerShell blocks script execution, invoke `.\.venv\Scripts\python.exe` directly.
 
-3. Install dependencies (install CPU-only PyTorch first to avoid downloading unused CUDA binaries):
+3. Install Python dependencies (install CPU PyTorch first to avoid unused CUDA binaries):
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -65,15 +66,27 @@ If PowerShell blocks activation scripts, run `.\.venv\Scripts\python.exe` direct
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 ```
 
-## Storage Paths & Environment Overrides
+4. **Embedding Model Setup**: `sentence-transformers/all-MiniLM-L6-v2` (384-D, ~90 MB) downloads automatically on first use into `%USERPROFILE%\.cache\huggingface\hub` (outside the Git repository).
 
-- **SQLite database**: `data/documents.db` relative to the project root (override via `DOCUMENT_ASSISTANT_DB_PATH`).
-- **ChromaDB vector directory**: `data/chroma` relative to the project root (override via `DOCUMENT_ASSISTANT_CHROMA_DIR`).
-- Both paths resolve independently of the directory where Uvicorn is launched.
+5. **Ollama LLM Setup**:
 
-## Running the Application
+```powershell
+winget install --id Ollama.Ollama -e
+ollama pull qwen2.5:1.5b
+ollama serve
+```
 
-Start Uvicorn:
+6. **Environment Variable Configuration**: Copy `.env.example` to `.env` (or export variables in your shell). Never commit `.env` or real credentials.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama HTTP API base URL |
+| `OLLAMA_MODEL` | `qwen2.5:1.5b` | Ollama model identifier |
+| `OLLAMA_TIMEOUT_SECONDS` | `120` | Request timeout for LLM generation |
+| `DOCUMENT_ASSISTANT_DB_PATH` | `data/documents.db` | Optional SQLite database file override |
+| `DOCUMENT_ASSISTANT_CHROMA_DIR` | `data/chroma` | Optional ChromaDB storage directory override |
+
+7. **Run the Server**:
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000
@@ -82,42 +95,43 @@ Start Uvicorn:
 - API base URL: `http://127.0.0.1:8000`
 - Swagger UI: `http://127.0.0.1:8000/docs`
 
-## API Endpoints
+## Complete API Endpoints
 
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/health` | Returns `{"status": "ok"}` |
-| `POST` | `/documents` | Creates, chunks, embeds, stores in SQLite, and indexes in ChromaDB (`201 Created`) |
-| `POST` | `/documents/upload` | Uploads, validates (`<= 5 MB`, `.txt`/`.md`/`.pdf`), extracts, chunks, embeds, stores, and indexes (`201 Created`) |
-| `GET` | `/documents` | Lists metadata (`doc_id`, `title`, `created_at`) newest-first without full text (`200 OK`) |
-| `GET` | `/documents/{doc_id}` | Returns `doc_id`, `title`, and full `text` (`200 OK` or `404 Not Found`) |
-| `GET` | `/documents/{doc_id}/chunks` | Returns ordered chunks (`chunk_index`, `text`, `start_char`, `end_char`) (`200 OK` or `404 Not Found`) |
-| `POST` | `/search` | Semantic ChromaDB search across all docs or filtered by optional `doc_id` (`200 OK`, `422`, or `503`) |
+| `POST` | `/documents` | Creates, chunks, embeds, stores in SQLite, and indexes in ChromaDB (`201`) |
+| `POST` | `/documents/upload` | Uploads `.txt`/`.md`/`.pdf` (`<= 5 MB`), extracts, chunks, embeds, stores, and indexes (`201`) |
+| `GET` | `/documents` | Lists metadata (`doc_id`, `title`, `created_at`) newest-first without full text (`200`) |
+| `GET` | `/documents/{doc_id}` | Returns `doc_id`, `title`, and full `text` (`200` or `404`) |
+| `GET` | `/documents/{doc_id}/chunks` | Returns ordered chunks (`chunk_index`, `text`, `start_char`, `end_char`) (`200` or `404`) |
+| `POST` | `/search` | Semantic ChromaDB search across all docs or filtered by optional `doc_id` (`200`, `422`, `503`) |
+| `POST` | `/ask` | Grounded RAG question answering with verifiable source citations (`200`, `422`, `502`, `503`) |
 
-### Example Document Upload
+### Example Upload Request
 
 ```powershell
 curl.exe -X POST "http://127.0.0.1:8000/documents/upload" -F "file=@machine_learning.txt"
 ```
 
-### Example Semantic Search Requests
-
-Global search across all indexed documents:
+### Example Semantic Search Request
 
 ```json
 {
-  "question": "How does machine learning work?",
-  "k": 3
+  "question": "How do computers learn patterns from training data?",
+  "k": 3,
+  "doc_id": "optional-document-id"
 }
 ```
 
-Document-specific search restricted to one `doc_id` via ChromaDB metadata filtering:
+### Example Question-Answering Request & Citation Response (`POST /ask`)
+
+Request:
 
 ```json
 {
-  "question": "How does machine learning work?",
-  "k": 3,
-  "doc_id": "02260d9a842e4e9488117a74369b55f7"
+  "question": "What is supervised learning?",
+  "doc_id": "optional-document-id"
 }
 ```
 
@@ -125,38 +139,37 @@ Illustrative response (`200 OK`):
 
 ```json
 {
-  "results": [
+  "answer": "Supervised learning uses labeled examples and iteratively adjusts weights to minimize prediction errors. [1]",
+  "sources": [
     {
-      "doc_id": "02260d9a842e4e9488117a74369b55f7",
+      "number": 1,
+      "doc_id": "actual-document-id",
       "title": "machine_learning.txt",
       "chunk_index": 0,
-      "text": "Machine learning is a core branch of artificial intelligence...",
-      "start_char": 0,
-      "end_char": 1000,
-      "score": 0.523886
+      "snippet": "Machine learning is a core branch of artificial intelligence where computers learn statistical patte"
     }
   ]
 }
 ```
 
-- `question` must be non-empty / non-whitespace (`422` otherwise).
-- `k` defaults to `3` and accepts integers `1 <= k <= 100` (`422` otherwise).
-- `doc_id` is optional; if provided, must be non-empty / non-whitespace (`422` otherwise). If the document has no indexed chunks, returns `{"results": []}`.
+When no supporting chunks exist or the retrieved context does not answer the question, `/ask` returns an explicit not-found message with `"sources": []`.
 
-## Running Automated Tests
+## Automated Testing
 
-All Pytest suites use isolated temporary SQLite and ChromaDB paths and controlled mock embeddings:
+Run the complete Pytest suite (uses isolated SQLite & ChromaDB directories and controlled mocks for embeddings and LLM calls):
 
 ```powershell
 .\.venv\Scripts\pytest.exe -v
 ```
 
-## Consistency, Recovery Behavior, and Known Limitations
+## Consistency, Limitations, and RAG Failure Modes
 
-- **Cross-store consistency & recovery**: SQLite commits documents, chunks, and embeddings first with `chroma_indexed = 0`, then upserts into ChromaDB and sets `chroma_indexed = 1`.
-  - If ChromaDB fails during upload/creation, the SQLite document is **not** lost (`chroma_indexed = 0` remains pending), and the endpoint returns `HTTP 503`.
-  - Before executing `POST /search`, any pending (`chroma_indexed = 0`) or missing ChromaDB entries are synchronized automatically from SQLite; if ChromaDB remains unavailable, `POST /search` returns `HTTP 503` rather than silently returning incomplete results.
-  - If the `data/chroma` folder is deleted, `init_db()` or the next search automatically rebuilds the entire ChromaDB collection from SQLite's stored embeddings without regenerating vectors.
-- **Embedding truncation**: `all-MiniLM-L6-v2` truncates tokens past `256` wordpiece tokens.
-- **PDF limitation**: Only text-based PDFs are supported; scanned and encrypted PDFs return `HTTP 400` (no OCR).
-- **No LLM answer generation yet**: `POST /search` returns ranked semantic chunks only (`POST /ask` is not implemented).
+- **SQLite / ChromaDB consistency**: SQLite commits documents, chunks, and embeddings first with `chroma_indexed = 0`; successful ChromaDB upsert sets `chroma_indexed = 1`. Outages return `HTTP 503` without deleting SQLite data and recover automatically on startup or next search; deleting `data/chroma` triggers automatic rebuild from SQLite without regenerating embeddings.
+- **PDF & model limitations**: Only text-based PDFs are supported (no OCR for scanned/encrypted PDFs). `all-MiniLM-L6-v2` truncates inputs exceeding `256` wordpiece tokens. Cosine similarity ranks candidates but is not a calibrated probability of factual correctness.
+- **Possible RAG failure modes**:
+  - **Relevant information not retrieved**: Semantic search misses the best passage due to phrasing mismatch or vocabulary gaps.
+  - **Information split across chunks**: An answer spanning chunk boundaries may lack complete context in a single chunk.
+  - **Incorrect or outdated document content**: Grounded RAG faithfully reflects errors present in uploaded source files.
+  - **LLM ignoring supplied context**: Small local models can occasionally rely on pretraining memory instead of `<SOURCES>`.
+  - **Unsupported or incorrect citations**: Models may omit `[n]` tags or cite out-of-range numbers (`rag.py` mitigates this with validation + one retry + `HTTP 502` on persistent failure).
+  - **Model context limitations**: Very large multi-document questions can exceed the `MAX_CONTEXT_CHARS` (`6000`) prompt budget or model context window.

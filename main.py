@@ -19,6 +19,8 @@ from chunking import chunk_text
 import db
 import embeddings
 from extract import PDFExtractionError, UnsupportedFileType, extract_text
+import llm
+import rag
 import search
 import vector_store
 
@@ -59,6 +61,32 @@ class SearchRequest(BaseModel):
     @classmethod
     def question_must_not_be_blank(cls, value: str) -> str:
         """Reject empty or whitespace-only search queries."""
+        if not value.strip():
+            raise ValueError("Question must not be empty or whitespace.")
+        return value
+
+    @field_validator("doc_id")
+    @classmethod
+    def doc_id_must_not_be_blank(cls, value: str | None) -> str | None:
+        """Reject empty or whitespace-only document ID filters."""
+        if value is not None and not value.strip():
+            raise ValueError("doc_id must not be empty or whitespace.")
+        return value
+
+
+class AskRequest(BaseModel):
+    """Request payload schema for RAG question answering with source citations."""
+
+    question: str
+    doc_id: str | None = Field(
+        default=None,
+        description="Optional document ID to restrict question answering to one document.",
+    )
+
+    @field_validator("question")
+    @classmethod
+    def question_must_not_be_blank(cls, value: str) -> str:
+        """Reject empty or whitespace-only questions."""
         if not value.strip():
             raise ValueError("Question must not be empty or whitespace.")
         return value
@@ -301,3 +329,37 @@ def search_documents(
             detail="Semantic search failed due to an internal indexing error.",
         ) from exc
     return {"results": results}
+
+
+@app.post("/ask")
+def ask_documents(payload: AskRequest) -> dict[str, object]:
+    """Answer a question using retrieved document chunks and source citations."""
+    try:
+        return rag.answer(
+            question=payload.question,
+            doc_id=payload.doc_id,
+        )
+    except (
+        embeddings.EmbeddingError,
+        vector_store.VectorStoreError,
+        llm.LLMUnavailableError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except (llm.LLMError, rag.CitationValidationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Question answering failed due to an internal server error.",
+        ) from exc
