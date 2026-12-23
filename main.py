@@ -1,9 +1,10 @@
-"""DocumentAssistant FastAPI application (Checkpoint 5).
+"""DocumentAssistant FastAPI application (Checkpoint 6).
 
-Provides a SQLite-backed API for checking service health, creating documents
-from JSON payloads, uploading validated .txt, .md, and .pdf files, chunking
-and embedding document text automatically, listing metadata, retrieving
-documents or chunks, and running semantic vector search.
+Provides a SQLite + ChromaDB-backed API for checking service health, creating
+documents from JSON payloads, uploading validated .txt, .md, and .pdf files,
+chunking and embedding text automatically, listing metadata, retrieving
+documents or chunks, and running persistent semantic vector search with optional
+document filtering.
 """
 
 from contextlib import asynccontextmanager
@@ -19,15 +20,19 @@ import db
 import embeddings
 from extract import PDFExtractionError, UnsupportedFileType, extract_text
 import search
+import vector_store
 
 MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB upload limit
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """Initialize SQLite storage and backfill missing chunks/embeddings."""
+    """Initialize SQLite storage, backfill embeddings, and sync ChromaDB."""
     db.init_db()
-    yield
+    try:
+        yield
+    finally:
+        vector_store.reset_cache()
 
 
 app = FastAPI(title="DocumentAssistant", lifespan=lifespan)
@@ -45,6 +50,10 @@ class SearchRequest(BaseModel):
 
     question: str
     k: int = Field(default=search.DEFAULT_TOP_K, ge=1, le=search.MAX_SEARCH_K)
+    doc_id: str | None = Field(
+        default=None,
+        description="Optional document ID to restrict search results to one document.",
+    )
 
     @field_validator("question")
     @classmethod
@@ -53,6 +62,42 @@ class SearchRequest(BaseModel):
         if not value.strip():
             raise ValueError("Question must not be empty or whitespace.")
         return value
+
+    @field_validator("doc_id")
+    @classmethod
+    def doc_id_must_not_be_blank(cls, value: str | None) -> str | None:
+        """Reject empty or whitespace-only document ID filters."""
+        if value is not None and not value.strip():
+            raise ValueError("doc_id must not be empty or whitespace.")
+        return value
+
+
+def _index_document_chunks(
+    doc_id: str,
+    title: str,
+    chunks: list[dict[str, str | int]],
+    chunk_vectors: list[list[float]],
+) -> None:
+    """Upsert document chunks into ChromaDB and mark them indexed in SQLite."""
+    if not chunks:
+        return
+
+    records = [
+        {
+            "doc_id": doc_id,
+            "chunk_index": chunk["chunk_index"],
+            "title": title,
+            "text": chunk["text"],
+            "start_char": chunk["start_char"],
+            "end_char": chunk["end_char"],
+            "embedding": vector,
+        }
+        for chunk, vector in zip(chunks, chunk_vectors)
+    ]
+    vector_store.upsert_chunks(records)
+    db.mark_chunks_indexed(
+        [(doc_id, int(chunk["chunk_index"])) for chunk in chunks]
+    )
 
 
 @app.get("/health")
@@ -63,7 +108,7 @@ def health_check() -> dict[str, str]:
 
 @app.post("/documents", status_code=status.HTTP_201_CREATED)
 def create_document(document: DocumentIn) -> dict[str, str]:
-    """Persist a JSON document, its chunks, and embeddings atomically."""
+    """Persist a JSON document in SQLite and index its vectors in ChromaDB."""
     doc_id = uuid4().hex
     chunks = chunk_text(document.text)
     try:
@@ -87,12 +132,21 @@ def create_document(document: DocumentIn) -> dict[str, str]:
         chunk_embeddings=chunk_vectors,
         embedding_model=embeddings.MODEL_NAME,
     )
+
+    try:
+        _index_document_chunks(doc_id, document.title, chunks, chunk_vectors)
+    except vector_store.VectorStoreError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Document saved to SQLite, but vector indexing failed and is pending recovery.",
+        ) from exc
+
     return {"doc_id": doc_id}
 
 
 @app.post("/documents/upload", status_code=status.HTTP_201_CREATED)
 async def upload_document(file: UploadFile = File(...)) -> dict[str, str | int]:
-    """Validate, extract text, chunk, embed, and store an uploaded document."""
+    """Validate, extract text, chunk, embed, store, and index an uploaded file."""
     safe_filename = Path(file.filename or "").name
     if not safe_filename:
         await file.close()
@@ -165,6 +219,21 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, str | int]:
         chunk_embeddings=chunk_vectors,
         embedding_model=embeddings.MODEL_NAME,
     )
+
+    try:
+        await run_in_threadpool(
+            _index_document_chunks,
+            doc_id,
+            safe_filename,
+            chunks,
+            chunk_vectors,
+        )
+    except vector_store.VectorStoreError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Document saved to SQLite, but vector indexing failed and is pending recovery.",
+        ) from exc
+
     return {
         "doc_id": doc_id,
         "character_count": len(text),
@@ -209,10 +278,14 @@ def get_document_chunks(doc_id: str) -> list[dict[str, str | int]]:
 def search_documents(
     payload: SearchRequest,
 ) -> dict[str, list[dict[str, str | int | float]]]:
-    """Search stored document chunks semantically by cosine similarity."""
+    """Search stored document chunks semantically using ChromaDB."""
     try:
-        results = search.search(question=payload.question, k=payload.k)
-    except embeddings.EmbeddingError as exc:
+        results = search.search(
+            question=payload.question,
+            k=payload.k,
+            doc_id=payload.doc_id,
+        )
+    except (embeddings.EmbeddingError, vector_store.VectorStoreError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),

@@ -1,37 +1,41 @@
 # DocumentAssistant
 
-A beginner-friendly FastAPI backend for ingesting documents, extracting text, chunking, persisting embeddings in SQLite, and running local semantic chunk retrieval—built incrementally across five checkpoints.
+A beginner-friendly FastAPI backend for ingesting documents, extracting text, chunking, persisting embeddings in SQLite, indexing vectors in persistent ChromaDB, and running semantic chunk search with optional document filtering.
 
 ## Features Implemented
 
 - **Health Check (`GET /health`)**: Service readiness endpoint.
-- **JSON Document Ingestion (`POST /documents`)**: Accepts a title and text body, chunks and embeds it, and stores everything atomically in SQLite.
-- **File Uploads & Extraction (`POST /documents/upload`)**: Validates `.txt`, `.md` (UTF-8), and text-based `.pdf` files up to `5 MB` using bounded async reads (`5 MB + 1`), extracts text cleanly, chunks, embeds, and persists atomically.
-- **Persistent SQLite Storage (`db.py`)**: Stores documents and chunks in `data/documents.db` using native `sqlite3`, parameterized SQL (`?` placeholders), foreign keys (`PRAGMA foreign_keys = ON`), and atomic transactions.
-- **Sliding-Window Chunking (`chunking.py`)**: Splits document text into overlapping chunks (default `1000` characters, `200` overlap, step `800`) preserving exact character offsets (`start_char`, `end_char`).
-- **Local CPU Embeddings (`embeddings.py`)**: Generates normalized 384-dimensional vectors locally using `sentence-transformers/all-MiniLM-L6-v2` without any paid API keys.
-- **Semantic Search (`search.py` / `POST /search`)**: Performs vectorized NumPy cosine similarity search against stored chunk embeddings and returns the top-`k` matching chunks ranked by similarity score.
-- **Automatic Startup Migration & Backfill**: Safely upgrades older databases on startup and backfills missing chunks and embeddings in batches without holding write locks open during model inference.
+- **JSON & Multipart File Ingestion (`POST /documents`, `POST /documents/upload`)**: Accepts JSON text or validated `.txt`, `.md` (UTF-8), and text-based `.pdf` files up to `5 MB` using bounded async reads (`5 MB + 1`), extracts text cleanly, chunks, embeds, stores in SQLite, and indexes into ChromaDB.
+- **Authoritative SQLite Storage (`db.py`)**: Stores documents, chunks, 384-D JSON embeddings, and a durable `chroma_indexed` sync flag in `data/documents.db` using native `sqlite3` and parameterized SQL (`?` placeholders) with `PRAGMA foreign_keys = ON`.
+- **Persistent ChromaDB Vector Index (`vector_store.py`)**: Stores derived vectors in a local persistent ChromaDB collection named `chunks` configured with cosine distance (`"hnsw:space": "cosine"`) under `data/chroma`, reusing explicit `all-MiniLM-L6-v2` embeddings.
+- **Sliding-Window Chunking (`chunking.py`)**: Splits document text into overlapping chunks (default `1000` characters, `200` overlap, step `800`) preserving exact `start_char` and `end_char` offsets.
+- **Local CPU Embeddings (`embeddings.py`)**: Lazily loads and caches `sentence-transformers/all-MiniLM-L6-v2` (384-dimensional normalized vectors) on CPU with batch size `32` and zero paid API keys.
+- **Semantic Search & Document Filtering (`search.py` / `POST /search`)**: Queries ChromaDB for top-`k` semantically nearest chunks across all documents or restricted to a single `doc_id` using ChromaDB metadata filtering (`where={"doc_id": ...}`).
+- **Automatic Migration, Backfill & Recovery**: Safely migrates older SQLite schemas on startup, backfills missing chunks/embeddings, syncs pending ChromaDB entries, and automatically rebuilds `data/chroma` from SQLite if the vector directory is deleted.
 
-## Architecture
+## Architecture: SQLite vs ChromaDB Responsibilities
 
 ```text
 DocumentAssistant/
-├── main.py          # FastAPI app, lifespan initialization, request/response models, HTTP endpoints
+├── main.py          # FastAPI app, lifespan sync/recovery, endpoints, HTTP error mapping
 ├── extract.py       # .txt / .md UTF-8 decoding and pypdf multi-page PDF text extraction
 ├── chunking.py      # Deterministic sliding-window character chunker (size=1000, overlap=200)
-├── embeddings.py    # Lazy-loaded CPU SentenceTransformer (all-MiniLM-L6-v2, 384-D, batching)
-├── db.py            # Native sqlite3 persistence, foreign keys, schema migration, and backfill
-├── search.py        # NumPy cosine similarity and top-k semantic chunk retrieval
-└── tests/           # Pytest unit and FastAPI TestClient integration suites
+├── embeddings.py    # Lazy-loaded CPU SentenceTransformer (all-MiniLM-L6-v2, 384-D)
+├── db.py            # Authoritative SQLite store (documents, chunks, embeddings, chroma_indexed)
+├── vector_store.py  # Derived persistent ChromaDB collection ('chunks', cosine distance)
+├── search.py        # ChromaDB semantic search + optional doc_id filter + NumPy math utility
+└── tests/           # Pytest unit and integration suites (39 tests)
 ```
+
+- **SQLite (`data/documents.db`)** is the authoritative source of truth for all documents, chunks, raw embeddings, and sync state (`chroma_indexed`).
+- **ChromaDB (`data/chroma`)** is the derived persistent vector index holding chunk IDs (`{doc_id}_{chunk_index}`), chunk text, 384-D embeddings, and metadata (`doc_id`, `chunk_index`, `title`, `start_char`, `end_char`).
 
 ## Tech Stack
 
 - **Language**: Python 3.11+
 - **Web Framework & Server**: FastAPI, Uvicorn, Pydantic, `python-multipart`
 - **Document Extraction**: `pypdf`
-- **Database**: Python built-in `sqlite3`
+- **Relational & Vector Storage**: Built-in `sqlite3`, `chromadb`
 - **Embeddings & Math**: `sentence-transformers` (`all-MiniLM-L6-v2`), PyTorch (CPU), NumPy
 - **Testing**: Pytest, `httpx` (`TestClient`)
 
@@ -51,9 +55,9 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
 
-If PowerShell blocks activation scripts, you can run `.\.venv\Scripts\python.exe` directly.
+If PowerShell blocks activation scripts, run `.\.venv\Scripts\python.exe` directly.
 
-3. Install runtime and development dependencies (optional CPU-only PyTorch first to avoid a multi-gigabyte CUDA download):
+3. Install dependencies (install CPU-only PyTorch first to avoid downloading unused CUDA binaries):
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -61,15 +65,11 @@ If PowerShell blocks activation scripts, you can run `.\.venv\Scripts\python.exe
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 ```
 
-## Embedding Model Setup & Initial Download
+## Storage Paths & Environment Overrides
 
-- **Model**: `sentence-transformers/all-MiniLM-L6-v2` (384-dimensional normalized embeddings, runs on CPU).
-- **Automatic Download & Caching**: On the first call to `embed_texts()` (when creating/uploading a document, searching, or backfilling legacy chunks), `sentence-transformers` downloads the model weights once to your local Hugging Face cache directory outside the project repository (`%USERPROFILE%\.cache\huggingface\hub`).
-- **Pre-download check (optional)**:
-
-```powershell
-.\.venv\Scripts\python.exe -c "import embeddings; print(len(embeddings.embed_texts(['warmup'])[0]))"
-```
+- **SQLite database**: `data/documents.db` relative to the project root (override via `DOCUMENT_ASSISTANT_DB_PATH`).
+- **ChromaDB vector directory**: `data/chroma` relative to the project root (override via `DOCUMENT_ASSISTANT_CHROMA_DIR`).
+- Both paths resolve independently of the directory where Uvicorn is launched.
 
 ## Running the Application
 
@@ -87,36 +87,37 @@ Start Uvicorn:
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/health` | Returns `{"status": "ok"}` |
-| `POST` | `/documents` | Creates, chunks, embeds, and stores a JSON document (`201 Created`) |
-| `POST` | `/documents/upload` | Uploads, validates (`<= 5 MB`, `.txt`/`.md`/`.pdf`), extracts, chunks, embeds, and stores a file (`201 Created`) |
+| `POST` | `/documents` | Creates, chunks, embeds, stores in SQLite, and indexes in ChromaDB (`201 Created`) |
+| `POST` | `/documents/upload` | Uploads, validates (`<= 5 MB`, `.txt`/`.md`/`.pdf`), extracts, chunks, embeds, stores, and indexes (`201 Created`) |
 | `GET` | `/documents` | Lists metadata (`doc_id`, `title`, `created_at`) newest-first without full text (`200 OK`) |
 | `GET` | `/documents/{doc_id}` | Returns `doc_id`, `title`, and full `text` (`200 OK` or `404 Not Found`) |
 | `GET` | `/documents/{doc_id}/chunks` | Returns ordered chunks (`chunk_index`, `text`, `start_char`, `end_char`) (`200 OK` or `404 Not Found`) |
-| `POST` | `/search` | Semantic cosine-similarity search returning top-`k` chunks (`200 OK` or `422 Unprocessable Content`) |
+| `POST` | `/search` | Semantic ChromaDB search across all docs or filtered by optional `doc_id` (`200 OK`, `422`, or `503`) |
 
 ### Example Document Upload
 
 ```powershell
-curl.exe -X POST "http://127.0.0.1:8000/documents/upload" -F "file=@sample.txt"
+curl.exe -X POST "http://127.0.0.1:8000/documents/upload" -F "file=@machine_learning.txt"
 ```
 
-Example response (`201 Created`):
+### Example Semantic Search Requests
+
+Global search across all indexed documents:
 
 ```json
 {
-  "doc_id": "02260d9a842e4e9488117a74369b55f7",
-  "character_count": 1204
+  "question": "How does machine learning work?",
+  "k": 3
 }
 ```
 
-### Example Semantic Search Request & Response
-
-Request (`POST /search`):
+Document-specific search restricted to one `doc_id` via ChromaDB metadata filtering:
 
 ```json
 {
-  "question": "How do computers learn patterns from training data?",
-  "k": 3
+  "question": "How does machine learning work?",
+  "k": 3,
+  "doc_id": "02260d9a842e4e9488117a74369b55f7"
 }
 ```
 
@@ -139,31 +140,23 @@ Illustrative response (`200 OK`):
 ```
 
 - `question` must be non-empty / non-whitespace (`422` otherwise).
-- `k` defaults to `3` and accepts integers from `1` to `100` (`422` otherwise).
-
-## SQLite Persistence & Embedding Storage
-
-- Database path defaults to `data/documents.db` relative to the repository root (overridable via `DOCUMENT_ASSISTANT_DB_PATH`).
-- `chunks` stores `doc_id`, `chunk_index`, `text`, `start_char`, `end_char`, `embedding` (JSON-serialized float list, not pickle), and `embedding_model` (`sentence-transformers/all-MiniLM-L6-v2`).
-- Existing documents created in earlier checkpoints are preserved and automatically backfilled on startup. Raw embedding vectors are never exposed in `GET /documents/{doc_id}`, `GET /documents/{doc_id}/chunks`, or `POST /search` responses.
+- `k` defaults to `3` and accepts integers `1 <= k <= 100` (`422` otherwise).
+- `doc_id` is optional; if provided, must be non-empty / non-whitespace (`422` otherwise). If the document has no indexed chunks, returns `{"results": []}`.
 
 ## Running Automated Tests
 
-All automated Pytest suites use isolated temporary SQLite databases and deterministic mock embeddings (so running Pytest does not touch `data/documents.db` or repeatedly load PyTorch weights):
+All Pytest suites use isolated temporary SQLite and ChromaDB paths and controlled mock embeddings:
 
 ```powershell
 .\.venv\Scripts\pytest.exe -v
 ```
 
-Or:
+## Consistency, Recovery Behavior, and Known Limitations
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest -v
-```
-
-## Current Limitations
-
-- **Brute-force search**: `POST /search` computes cosine similarity in memory across all stored chunk embeddings in SQLite (`matrix @ query_vec`). This is intended as a lightweight initial implementation for small-to-medium local collections rather than a million-scale vector index.
-- **Embedding model truncation**: `all-MiniLM-L6-v2` truncates inputs beyond `256` wordpiece tokens; our `1,000`-character chunk size aligns well for typical prose, though dense token sequences beyond 256 tokens are truncated during embedding without modifying stored character chunks.
-- **PDF extraction**: Only text-based PDFs are supported; scanned (image-only) and encrypted PDFs return `HTTP 400` (OCR is not implemented).
-- **No LLM answer generation**: The project currently stops at semantic chunk retrieval (`POST /search`); LLM question-answering (`POST /ask`) is outside the current scope.
+- **Cross-store consistency & recovery**: SQLite commits documents, chunks, and embeddings first with `chroma_indexed = 0`, then upserts into ChromaDB and sets `chroma_indexed = 1`.
+  - If ChromaDB fails during upload/creation, the SQLite document is **not** lost (`chroma_indexed = 0` remains pending), and the endpoint returns `HTTP 503`.
+  - Before executing `POST /search`, any pending (`chroma_indexed = 0`) or missing ChromaDB entries are synchronized automatically from SQLite; if ChromaDB remains unavailable, `POST /search` returns `HTTP 503` rather than silently returning incomplete results.
+  - If the `data/chroma` folder is deleted, `init_db()` or the next search automatically rebuilds the entire ChromaDB collection from SQLite's stored embeddings without regenerating vectors.
+- **Embedding truncation**: `all-MiniLM-L6-v2` truncates tokens past `256` wordpiece tokens.
+- **PDF limitation**: Only text-based PDFs are supported; scanned and encrypted PDFs return `HTTP 400` (no OCR).
+- **No LLM answer generation yet**: `POST /search` returns ranked semantic chunks only (`POST /ask` is not implemented).

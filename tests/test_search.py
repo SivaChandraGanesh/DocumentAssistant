@@ -1,4 +1,4 @@
-"""Unit tests for cosine similarity and semantic search using controlled mocks."""
+"""Unit tests for cosine similarity and ChromaDB-backed semantic search."""
 
 import math
 from pathlib import Path
@@ -9,6 +9,7 @@ import pytest
 import db
 import embeddings
 import search
+import vector_store
 
 
 def _unit_vec(index_weights: dict[int, float]) -> list[float]:
@@ -17,6 +18,21 @@ def _unit_vec(index_weights: dict[int, float]) -> list[float]:
         vec[idx] = weight
     norm = np.linalg.norm(vec)
     return (vec / norm).tolist()
+
+
+@pytest.fixture()
+def isolated_stores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path]:
+    test_db = tmp_path / "search_test.db"
+    test_chroma = tmp_path / "search_chroma"
+    monkeypatch.setenv(db.DB_PATH_ENV_VAR, str(test_db))
+    monkeypatch.setenv(vector_store.CHROMA_DIR_ENV_VAR, str(test_chroma))
+    vector_store.reset_cache()
+    try:
+        yield test_db, test_chroma
+    finally:
+        vector_store.reset_cache()
 
 
 def test_cosine_similarity_identical_orthogonal_and_opposite() -> None:
@@ -43,30 +59,36 @@ def test_cosine_similarity_rejects_invalid_inputs(a: object, b: object) -> None:
 
 
 def test_search_empty_index_returns_empty_list(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    isolated_stores: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    test_db = tmp_path / "empty_search.db"
-    db.init_db(db_path=test_db)
+    test_db, test_chroma = isolated_stores
+    db.init_db(db_path=test_db, persist_directory=test_chroma)
 
     def _should_not_run(texts: list[str], batch_size: int = 32) -> list[list[float]]:
         raise AssertionError("embed_texts should not be called on empty index")
 
     monkeypatch.setattr(embeddings, "embed_texts", _should_not_run)
-    assert search.search("What is machine learning?", db_path=test_db) == []
+    assert (
+        search.search(
+            "What is machine learning?",
+            db_path=test_db,
+            persist_directory=test_chroma,
+        )
+        == []
+    )
 
 
-def test_search_ranking_top_k_and_deterministic_tie_breaking(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_search_ranking_top_k_filtering_and_deterministic_tie_breaking(
+    isolated_stores: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    test_db = tmp_path / "search_rank.db"
-    db.init_db(db_path=test_db)
+    test_db, test_chroma = isolated_stores
+    db.init_db(db_path=test_db, persist_directory=test_chroma)
 
-    # Create vectors with controlled angles relative to query vector [1, 0, ...].
-    v_high = _unit_vec({0: 1.0})  # score = 1.0
-    v_mid_tie = _unit_vec({0: 0.6, 1: 0.8})  # score = 0.6
-    v_low = _unit_vec({1: 1.0})  # score = 0.0
+    v_high = _unit_vec({0: 1.0})  # cosine sim = 1.0
+    v_mid_tie = _unit_vec({0: 0.6, 1: 0.8})  # cosine sim = 0.6
+    v_low = _unit_vec({1: 1.0})  # cosine sim = 0.0
 
-    # Insert doc-b before doc-a so tie-breaking proves deterministic doc_id/chunk_index order.
+    # Insert doc-b before doc-a to verify deterministic tie-breaking by (doc_id, chunk_index).
     db.save_document(
         doc_id="doc-b",
         title="Doc B",
@@ -89,6 +111,7 @@ def test_search_ranking_top_k_and_deterministic_tie_breaking(
         chunk_embeddings=[v_mid_tie, v_high],
         db_path=test_db,
     )
+    db.sync_vector_index(db_path=test_db, persist_directory=test_chroma)
 
     monkeypatch.setattr(
         embeddings,
@@ -96,17 +119,16 @@ def test_search_ranking_top_k_and_deterministic_tie_breaking(
         lambda texts, batch_size=32: [v_high for _ in texts],
     )
 
-    # Default k=3 returns top 3 in descending score order with doc-a before doc-b on 0.6 tie.
-    top3 = search.search("query", db_path=test_db)
+    top3 = search.search("query", db_path=test_db, persist_directory=test_chroma)
     assert len(top3) == 3
     assert [(r["doc_id"], r["chunk_index"]) for r in top3] == [
         ("doc-a", 1),
         ("doc-a", 0),
         ("doc-b", 0),
     ]
-    assert top3[0]["score"] == pytest.approx(1.0)
-    assert top3[1]["score"] == pytest.approx(0.6)
-    assert top3[2]["score"] == pytest.approx(0.6)
+    assert top3[0]["score"] == pytest.approx(1.0, abs=1e-5)
+    assert top3[1]["score"] == pytest.approx(0.6, abs=1e-5)
+    assert top3[2]["score"] == pytest.approx(0.6, abs=1e-5)
     for result in top3:
         assert set(result.keys()) == {
             "doc_id",
@@ -119,25 +141,37 @@ def test_search_ranking_top_k_and_deterministic_tie_breaking(
         }
 
     # k greater than total stored chunks returns all available chunks.
-    all_results = search.search("query", k=10, db_path=test_db)
+    all_results = search.search(
+        "query", k=10, db_path=test_db, persist_directory=test_chroma
+    )
     assert len(all_results) == 4
-    assert all_results[-1]["score"] == pytest.approx(0.0)
+    assert all_results[-1]["score"] == pytest.approx(0.0, abs=1e-5)
+
+    # Filtered search restricts results strictly to doc-b.
+    filtered = search.search(
+        "query", k=5, doc_id="doc-b", db_path=test_db, persist_directory=test_chroma
+    )
+    assert len(filtered) == 2
+    assert all(item["doc_id"] == "doc-b" for item in filtered)
 
 
 def test_search_validation_and_incompatible_model_rejection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    isolated_stores: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    test_db = tmp_path / "search_validation.db"
-    db.init_db(db_path=test_db)
+    test_db, test_chroma = isolated_stores
+    db.init_db(db_path=test_db, persist_directory=test_chroma)
 
     with pytest.raises(ValueError):
-        search.search("   ", db_path=test_db)
+        search.search("   ", db_path=test_db, persist_directory=test_chroma)
     with pytest.raises(ValueError):
-        search.search("valid", k=0, db_path=test_db)
+        search.search("valid", k=0, db_path=test_db, persist_directory=test_chroma)
     with pytest.raises(ValueError):
-        search.search("valid", k=101, db_path=test_db)
+        search.search("valid", k=101, db_path=test_db, persist_directory=test_chroma)
+    with pytest.raises(ValueError):
+        search.search(
+            "valid", doc_id="   ", db_path=test_db, persist_directory=test_chroma
+        )
 
-    # Save a chunk with an incompatible embedding model name.
     db.save_document(
         doc_id="incompatible-doc",
         title="Old Model",
@@ -154,4 +188,4 @@ def test_search_validation_and_incompatible_model_rejection(
         lambda texts, batch_size=32: [_unit_vec({0: 1.0}) for _ in texts],
     )
     with pytest.raises(ValueError, match="Incompatible embedding model"):
-        search.search("some text", db_path=test_db)
+        search.search("some text", db_path=test_db, persist_directory=test_chroma)

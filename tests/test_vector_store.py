@@ -1,0 +1,176 @@
+"""Unit and persistence tests for ChromaDB vector_store.py (Checkpoint 6)."""
+
+import math
+from pathlib import Path
+import shutil
+
+import numpy as np
+import pytest
+
+import embeddings
+import vector_store
+
+
+def _unit_vec(index_weights: dict[int, float]) -> list[float]:
+    vec = np.zeros(embeddings.EMBEDDING_DIMENSION, dtype=np.float64)
+    for idx, weight in index_weights.items():
+        vec[idx] = weight
+    norm = np.linalg.norm(vec)
+    return (vec / norm).tolist()
+
+
+@pytest.fixture()
+def chroma_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "chroma_store"
+    monkeypatch.setenv(vector_store.CHROMA_DIR_ENV_VAR, str(path))
+    vector_store.reset_cache()
+    try:
+        yield path
+    finally:
+        vector_store.reset_cache()
+
+
+def test_collection_creation_cosine_metadata_and_empty_query(chroma_dir: Path) -> None:
+    collection = vector_store.get_collection()
+    assert collection.name == "chunks"
+    assert collection.metadata is not None
+    assert collection.metadata["hnsw:space"] == "cosine"
+    assert collection.metadata["embedding_model"] == embeddings.MODEL_NAME
+    assert int(collection.metadata["embedding_dimension"]) == embeddings.EMBEDDING_DIMENSION
+    assert vector_store.get_indexed_count() == 0
+
+    assert vector_store.query_chunks(_unit_vec({0: 1.0}), k=3) == []
+
+
+def test_explicit_upsert_chunk_ids_metadata_idempotency_and_reopen_persistence(
+    chroma_dir: Path,
+) -> None:
+    vec_ml = _unit_vec({0: 1.0})
+    vec_space = _unit_vec({1: 1.0})
+
+    records = [
+        {
+            "doc_id": "doc-ml",
+            "chunk_index": 0,
+            "title": "ml.txt",
+            "text": "Machine learning learns patterns.",
+            "start_char": 0,
+            "end_char": 33,
+            "embedding": vec_ml,
+        },
+        {
+            "doc_id": "doc-space",
+            "chunk_index": 0,
+            "title": "space.txt",
+            "text": "Saturn has bright icy rings.",
+            "start_char": 0,
+            "end_char": 28,
+            "embedding": vec_space,
+        },
+    ]
+
+    assert vector_store.upsert_chunks(records, batch_size=1) == 2
+    # Idempotent re-upsert must not duplicate chunk entries.
+    assert vector_store.upsert_chunks(records, batch_size=2) == 2
+    assert vector_store.get_indexed_count() == 2
+    assert vector_store.get_indexed_ids() == {"doc-ml_0", "doc-space_0"}
+
+    # Reopen PersistentClient from disk after clearing in-memory cache.
+    vector_store.reset_cache()
+    assert vector_store.get_indexed_count() == 2
+
+    results = vector_store.query_chunks(vec_ml, k=5)
+    assert len(results) == 2
+    assert results[0]["doc_id"] == "doc-ml"
+    assert results[0]["title"] == "ml.txt"
+    assert results[0]["chunk_index"] == 0
+    assert results[0]["start_char"] == 0
+    assert results[0]["end_char"] == 33
+    assert results[0]["score"] == pytest.approx(1.0)
+    assert results[1]["doc_id"] == "doc-space"
+    assert results[1]["score"] == pytest.approx(0.0)
+
+
+def test_document_specific_filtering_and_empty_filter_results(
+    chroma_dir: Path,
+) -> None:
+    vec_a = _unit_vec({0: 1.0})
+    vec_b = _unit_vec({0: 0.9, 1: 0.43588989})
+
+    vector_store.upsert_chunks(
+        [
+            {
+                "doc_id": "doc-1",
+                "chunk_index": 0,
+                "title": "One",
+                "text": "First doc text.",
+                "start_char": 0,
+                "end_char": 15,
+                "embedding": vec_a,
+            },
+            {
+                "doc_id": "doc-2",
+                "chunk_index": 0,
+                "title": "Two",
+                "text": "Second doc text.",
+                "start_char": 0,
+                "end_char": 16,
+                "embedding": vec_b,
+            },
+        ]
+    )
+
+    filtered = vector_store.query_chunks(vec_a, k=3, doc_id="doc-2")
+    assert len(filtered) == 1
+    assert filtered[0]["doc_id"] == "doc-2"
+
+    assert vector_store.query_chunks(vec_a, k=3, doc_id="nonexistent-doc") == []
+
+
+def test_incompatible_dimensions_and_non_finite_vectors_rejected(
+    chroma_dir: Path,
+) -> None:
+    with pytest.raises(ValueError, match="dimension"):
+        vector_store.upsert_chunks(
+            [
+                {
+                    "doc_id": "bad",
+                    "chunk_index": 0,
+                    "title": "Bad",
+                    "text": "Bad dim",
+                    "start_char": 0,
+                    "end_char": 7,
+                    "embedding": [1.0, 2.0, 3.0],
+                }
+            ]
+        )
+
+    bad_nan = [0.0] * embeddings.EMBEDDING_DIMENSION
+    bad_nan[0] = math.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        vector_store.query_chunks(bad_nan, k=3)
+
+
+def test_directory_recovery_recreates_missing_store(chroma_dir: Path) -> None:
+    vector_store.upsert_chunks(
+        [
+            {
+                "doc_id": "d1",
+                "chunk_index": 0,
+                "title": "T1",
+                "text": "Some text",
+                "start_char": 0,
+                "end_char": 9,
+                "embedding": _unit_vec({0: 1.0}),
+            }
+        ]
+    )
+    assert vector_store.get_indexed_count() == 1
+
+    # Simulate deleting the ChromaDB directory while client is reset.
+    vector_store.reset_cache()
+    shutil.rmtree(chroma_dir)
+    assert not chroma_dir.exists()
+
+    # Re-accessing creates a fresh empty collection cleanly.
+    assert vector_store.get_indexed_count() == 0
