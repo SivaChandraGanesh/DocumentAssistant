@@ -68,21 +68,38 @@ If PowerShell blocks script execution, invoke `.\.venv\Scripts\python.exe` direc
 
 4. **Embedding Model Setup**: `sentence-transformers/all-MiniLM-L6-v2` (384-D, ~90 MB) downloads automatically on first use into `%USERPROFILE%\.cache\huggingface\hub` (outside the Git repository).
 
-5. **Ollama LLM Setup**:
+5. **Ollama LLM Setup (Zero-Cost Local-Only Guarantee)**:
+
+This project strictly uses free local CPU inference via Ollama—**no paid APIs (OpenAI, Anthropic, Gemini), no API keys, no billing accounts, and no external provider fallback**.
 
 ```powershell
 winget install --id Ollama.Ollama -e
+[Environment]::SetEnvironmentVariable("OLLAMA_NO_CLOUD", "1", "User")
 ollama pull qwen2.5:1.5b
 ollama serve
 ```
+
+You can also disable Ollama cloud features permanently in `%USERPROFILE%\.ollama\server.json`:
+
+```json
+{"disable_ollama_cloud": true}
+```
+
+Restart Ollama after applying `OLLAMA_NO_CLOUD=1` or updating `server.json` so its server log reports `Ollama cloud disabled: true`.
+
+In addition, `llm.py` enforces strict local-only safeguards:
+- Only approved loopback hosts (`127.0.0.1`, `localhost`, `::1`) are allowed in `OLLAMA_BASE_URL` (embedded credentials, paths, queries, fragments, and external hosts are rejected).
+- HTTP proxies (`ProxyHandler({})`) and HTTP redirects (`_NoRedirectHandler`) are completely disabled.
+- Cloud/remote Ollama model tags (such as `*:cloud` or `*-cloud`) are rejected.
 
 6. **Environment Variable Configuration**: Copy `.env.example` to `.env` (or export variables in your shell). Never commit `.env` or real credentials.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama HTTP API base URL |
-| `OLLAMA_MODEL` | `qwen2.5:1.5b` | Ollama model identifier |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Local loopback Ollama HTTP API base URL |
+| `OLLAMA_MODEL` | `qwen2.5:1.5b` | Local Ollama model identifier (cloud tags blocked) |
 | `OLLAMA_TIMEOUT_SECONDS` | `120` | Request timeout for LLM generation |
+| `OLLAMA_NO_CLOUD` | `1` (set on Ollama service) | Disables Ollama cloud features (remote inference & web search) |
 | `DOCUMENT_ASSISTANT_DB_PATH` | `data/documents.db` | Optional SQLite database file override |
 | `DOCUMENT_ASSISTANT_CHROMA_DIR` | `data/chroma` | Optional ChromaDB storage directory override |
 

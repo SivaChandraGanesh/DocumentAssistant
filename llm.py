@@ -1,8 +1,10 @@
-"""Local LLM client wrapper using Ollama's HTTP API (Checkpoint 7).
+"""Local-only LLM client wrapper using Ollama's HTTP API.
 
-Keeps provider-specific configuration, timeouts, and error handling separate
-from RAG prompting and citation validation logic. Uses Python's standard library
-so no extra runtime dependency is required.
+Enforces zero-cost local loopback inference:
+- Only approved loopback hosts (127.0.0.1, localhost, ::1) are allowed.
+- HTTP proxies and HTTP redirects are disabled.
+- Cloud/remote Ollama model tags (such as *:cloud or *-cloud) are rejected.
+- No external LLM provider fallback exists.
 """
 
 import json
@@ -14,31 +16,88 @@ import urllib.request
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen2.5:1.5b"
 DEFAULT_OLLAMA_TIMEOUT_SECONDS = 120.0
+APPROVED_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 class LLMError(Exception):
-    """Raised when the LLM provider returns an invalid or failed response."""
+    """Raised when the LLM provider returns an invalid or blocked response."""
 
 
 class LLMUnavailableError(LLMError):
-    """Raised when the LLM runtime or configured model cannot be reached."""
+    """Raised when the local LLM runtime or configured model cannot be reached."""
 
 
-def get_base_url() -> str:
-    """Return the configured Ollama server base URL."""
-    url = os.environ.get("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL).strip()
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject all HTTP redirects so requests can never bounce to external hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "HTTP redirects are disabled for local-only LLM inference.",
+            headers,
+            fp,
+        )
+
+
+# Disable system proxies (HTTP_PROXY/HTTPS_PROXY) and block all HTTP redirects.
+_LOCAL_ONLY_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+def _validate_local_base_url(raw_url: str) -> str:
+    """Validate that OLLAMA_BASE_URL strictly targets an approved loopback host."""
+    url = raw_url.strip()
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise LLMError("OLLAMA_BASE_URL must be a valid HTTP or HTTPS URL.")
+    if parsed.username is not None or parsed.password is not None:
+        raise LLMError("OLLAMA_BASE_URL must not contain embedded credentials.")
+    if parsed.path not in {"", "/"} or parsed.params or parsed.query or parsed.fragment:
+        raise LLMError(
+            "OLLAMA_BASE_URL must not include paths, query parameters, or fragments."
+        )
+    hostname = (parsed.hostname or "").lower()
+    if hostname not in APPROVED_LOOPBACK_HOSTS:
+        raise LLMError(
+            f"External LLM host '{hostname or 'unknown'}' is blocked. "
+            "Only local loopback hosts (127.0.0.1, localhost, ::1) are allowed."
+        )
     return url.rstrip("/")
 
 
-def get_model_name() -> str:
-    """Return the configured Ollama model identifier."""
-    model = os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip()
+def _validate_local_model_name(raw_model: str) -> str:
+    """Reject empty or cloud/remote Ollama model tags."""
+    model = raw_model.strip()
     if not model:
-        raise LLMError("OLLAMA_MODEL must not be empty.")
+        raise LLMError("Model name must not be empty.")
+    lower = model.lower()
+    if (
+        ":cloud" in lower
+        or lower.endswith("-cloud")
+        or lower.startswith("http://")
+        or lower.startswith("https://")
+    ):
+        raise LLMError(
+            f"Cloud or remote model '{model}' is blocked. Only local Ollama models are allowed."
+        )
     return model
+
+
+def get_base_url() -> str:
+    """Return the validated local loopback Ollama server base URL."""
+    return _validate_local_base_url(
+        os.environ.get("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL)
+    )
+
+
+def get_model_name() -> str:
+    """Return the validated local Ollama model identifier."""
+    return _validate_local_model_name(
+        os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
+    )
 
 
 def get_timeout_seconds() -> float:
@@ -61,28 +120,28 @@ def generate(
     temperature: float = 0.0,
     timeout: float | None = None,
 ) -> str:
-    """Generate a text completion from the local Ollama server.
+    """Generate a text completion strictly from the local loopback Ollama server.
 
     Args:
         prompt: Non-empty prompt string sent to the model.
-        model: Optional model identifier override (defaults to OLLAMA_MODEL).
+        model: Optional local model identifier override (defaults to OLLAMA_MODEL).
         temperature: Sampling temperature (0.0 for deterministic grounded output).
         timeout: Optional timeout override in seconds.
 
     Returns:
-        Stripped response text generated by the model.
+        Stripped response text generated by the local model.
 
     Raises:
         ValueError: If prompt is blank or timeout <= 0.
-        LLMUnavailableError: If Ollama cannot be reached, times out, or lacks the model.
-        LLMError: If Ollama returns an HTTP error, invalid JSON, or empty response.
+        LLMUnavailableError: If local Ollama cannot be reached, times out, or lacks the model.
+        LLMError: If configuration is non-local/cloud, a redirect occurs, or response is invalid.
     """
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("Prompt must not be empty or whitespace.")
 
-    selected_model = (model if model is not None else get_model_name()).strip()
-    if not selected_model:
-        raise LLMError("Model name must not be empty.")
+    selected_model = (
+        _validate_local_model_name(model) if model is not None else get_model_name()
+    )
 
     request_timeout = get_timeout_seconds() if timeout is None else float(timeout)
     if request_timeout <= 0:
@@ -106,9 +165,13 @@ def generate(
     )
 
     try:
-        with urllib.request.urlopen(request, timeout=request_timeout) as response:
+        with _LOCAL_ONLY_OPENER.open(request, timeout=request_timeout) as response:
             raw_body = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            raise LLMError(
+                "HTTP redirects are disabled for local-only LLM inference."
+            ) from exc
         if exc.code == 404:
             raise LLMUnavailableError(
                 f"Ollama model '{selected_model}' is unavailable. Pull it locally before querying."
