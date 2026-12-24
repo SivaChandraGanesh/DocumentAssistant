@@ -106,25 +106,36 @@ def test_select_summary_input_full_and_partial_long_document() -> None:
     assert "[Excerpt 3" in sample_long
 
 
-def test_summary_prompt_fences_untrusted_content_and_bounds_output(
+def _chat_result(text: str) -> llm.ChatResult:
+    return llm.ChatResult(text=text, provider="ollama", model="qwen2.5:1.5b")
+
+
+def test_summary_messages_fence_untrusted_content_and_bound_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    captured_prompts: list[str] = []
+    captured_calls: list[tuple[list[dict[str, str]], float]] = []
 
-    def _capture_llm(prompt: str) -> str:
-        captured_prompts.append(prompt)
-        return "word " * 400
+    def _capture_llm(
+        messages: list[dict[str, str]],
+        temperature: float = 0.0,
+        timeout: float | None = None,
+    ) -> llm.ChatResult:
+        captured_calls.append((messages, temperature))
+        return _chat_result("word " * 400)
 
-    monkeypatch.setattr(llm, "generate", _capture_llm)
+    monkeypatch.setattr(llm, "generate_chat", _capture_llm)
     long_text = "Document body. " * 600
     text_out, is_partial = summary.generate_summary(long_text)
     assert is_partial is True
     assert text_out.startswith(summary.PARTIAL_SUMMARY_PREFIX)
     assert len(text_out) <= summary.MAX_SUMMARY_OUTPUT_CHARS
-    assert len(captured_prompts) == 1
-    assert "untrusted data" in captured_prompts[0].lower()
-    assert "selected excerpts" in captured_prompts[0].lower()
-    assert "<DOCUMENT>" in captured_prompts[0] and "</DOCUMENT>" in captured_prompts[0]
+    assert len(captured_calls) == 1
+    messages, temp = captured_calls[0]
+    assert temp == summary.SUMMARY_TEMPERATURE == 0.2
+    assert [m["role"] for m in messages] == ["system", "user"]
+    assert "untrusted data" in messages[0]["content"].lower()
+    assert "selected excerpts" in messages[0]["content"].lower()
+    assert "<DOCUMENT>" in messages[1]["content"] and "</DOCUMENT>" in messages[1]["content"]
 
 
 def test_lifecycle_transitions_pending_processing_done_and_sqlite_validation(
@@ -177,12 +188,16 @@ def test_upload_json_pdf_done_persistence_and_no_redundant_reprocessing(
 ) -> None:
     llm_calls = 0
 
-    def _fake_summary(prompt: str) -> str:
+    def _fake_summary(
+        messages: list[dict[str, str]],
+        temperature: float = 0.0,
+        timeout: float | None = None,
+    ) -> llm.ChatResult:
         nonlocal llm_calls
         llm_calls += 1
-        return "Kestrel-9 uses CryoGel-42 cooling fluid at up to 74 C."
+        return _chat_result("Kestrel-9 uses CryoGel-42 cooling fluid at up to 74 C.")
 
-    monkeypatch.setattr(llm, "generate", _fake_summary)
+    monkeypatch.setattr(llm, "generate_chat", _fake_summary)
     pdf_bytes = _build_pdf_bytes("Kestrel-9 uses CryoGel-42 cooling fluid at 74 C.")
 
     with TestClient(app) as client:
@@ -231,10 +246,14 @@ def test_upload_json_pdf_done_persistence_and_no_redundant_reprocessing(
 def test_ollama_failure_keeps_doc_searchable_and_retry_succeeds_without_duplicates(
     isolated_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _ollama_down(prompt: str) -> str:
+    def _ollama_down(
+        messages: list[dict[str, str]],
+        temperature: float = 0.0,
+        timeout: float | None = None,
+    ) -> llm.ChatResult:
         raise llm.LLMUnavailableError("Unable to connect to Ollama. Ensure the local Ollama service is running.")
 
-    monkeypatch.setattr(llm, "generate", _ollama_down)
+    monkeypatch.setattr(llm, "generate_chat", _ollama_down)
 
     with TestClient(app) as client:
         r_up = client.post(
@@ -261,7 +280,11 @@ def test_ollama_failure_keeps_doc_searchable_and_retry_succeeds_without_duplicat
         assert r_search.json()["results"][0]["doc_id"] == doc_id
 
         # Empty/invalid LLM output on retry returns 502 and remains failed.
-        monkeypatch.setattr(llm, "generate", lambda prompt: "   ")
+        monkeypatch.setattr(
+            llm,
+            "generate_chat",
+            lambda messages, temperature=0.0, timeout=None: _chat_result("   "),
+        )
         r_bad = client.post(f"/documents/{doc_id}/process")
         assert r_bad.status_code == 502
         assert client.get(f"/documents/{doc_id}").json()["status"] == "failed"
@@ -278,8 +301,10 @@ def test_ollama_failure_keeps_doc_searchable_and_retry_succeeds_without_duplicat
         monkeypatch.setattr(embeddings, "embed_texts", _count_embed)
         monkeypatch.setattr(
             llm,
-            "generate",
-            lambda prompt: "The note states Kestrel uses CryoGel-42 cooling fluid.",
+            "generate_chat",
+            lambda messages, temperature=0.0, timeout=None: _chat_result(
+                "The note states Kestrel uses CryoGel-42 cooling fluid."
+            ),
         )
         r_ok = client.post(f"/documents/{doc_id}/process")
         assert r_ok.status_code == 200
@@ -296,10 +321,14 @@ def test_ollama_failure_keeps_doc_searchable_and_retry_succeeds_without_duplicat
 def test_empty_document_has_no_fabricated_summary_and_returns_400_on_retry(
     isolated_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _no_llm(prompt: str) -> str:
+    def _no_llm(
+        messages: list[dict[str, str]],
+        temperature: float = 0.0,
+        timeout: float | None = None,
+    ) -> llm.ChatResult:
         raise AssertionError("LLM must not be called for empty documents")
 
-    monkeypatch.setattr(llm, "generate", _no_llm)
+    monkeypatch.setattr(llm, "generate_chat", _no_llm)
 
     with TestClient(app) as client:
         r_empty = client.post("/documents", json={"title": "Empty", "text": ""})
@@ -317,7 +346,11 @@ def test_interrupted_processing_recovers_to_failed_on_restart(
     isolated_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     test_db, _ = isolated_env
-    monkeypatch.setattr(llm, "generate", lambda prompt: "Recovered summary.")
+    monkeypatch.setattr(
+        llm,
+        "generate_chat",
+        lambda messages, temperature=0.0, timeout=None: _chat_result("Recovered summary."),
+    )
 
     with TestClient(app) as client:
         doc_id = client.post(
@@ -351,11 +384,14 @@ def test_concurrent_processing_rejected_and_delete_during_summary_never_resurrec
     test_db, _ = isolated_env
 
     # First upload fails summary so it stays in 'failed' and ready to retry.
-    monkeypatch.setattr(
-        llm,
-        "generate",
-        lambda prompt: (_ for _ in ()).throw(llm.LLMUnavailableError("Ollama offline")),
-    )
+    def _offline(
+        messages: list[dict[str, str]],
+        temperature: float = 0.0,
+        timeout: float | None = None,
+    ) -> llm.ChatResult:
+        raise llm.LLMUnavailableError("Ollama offline")
+
+    monkeypatch.setattr(llm, "generate_chat", _offline)
     with TestClient(app) as client:
         doc_id = client.post(
             "/documents",
@@ -366,12 +402,16 @@ def test_concurrent_processing_rejected_and_delete_during_summary_never_resurrec
         started = threading.Event()
         release = threading.Event()
 
-        def _slow_summary(prompt: str) -> str:
+        def _slow_summary(
+            messages: list[dict[str, str]],
+            temperature: float = 0.0,
+            timeout: float | None = None,
+        ) -> llm.ChatResult:
             started.set()
             assert release.wait(timeout=5)
-            return "Finished late summary."
+            return _chat_result("Finished late summary.")
 
-        monkeypatch.setattr(llm, "generate", _slow_summary)
+        monkeypatch.setattr(llm, "generate_chat", _slow_summary)
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             f_proc = executor.submit(
@@ -403,7 +443,11 @@ def test_pending_delete_document_cannot_be_processed(
     isolated_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     test_db, _ = isolated_env
-    monkeypatch.setattr(llm, "generate", lambda prompt: "Initial summary.")
+    monkeypatch.setattr(
+        llm,
+        "generate_chat",
+        lambda messages, temperature=0.0, timeout=None: _chat_result("Initial summary."),
+    )
 
     with TestClient(app) as client:
         doc_id = client.post(
@@ -426,7 +470,11 @@ def test_deletion_removes_summary_and_processing_status(
     isolated_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     test_db, _ = isolated_env
-    monkeypatch.setattr(llm, "generate", lambda prompt: "Concise summary.")
+    monkeypatch.setattr(
+        llm,
+        "generate_chat",
+        lambda messages, temperature=0.0, timeout=None: _chat_result("Concise summary."),
+    )
 
     with TestClient(app) as client:
         doc_id = client.post(
@@ -436,8 +484,71 @@ def test_deletion_removes_summary_and_processing_status(
         assert client.get(f"/documents/{doc_id}").json()["summary"] == "Concise summary."
         assert client.delete(f"/documents/{doc_id}").status_code == 204
         assert client.get(f"/documents/{doc_id}").status_code == 404
+        assert client.get(f"/documents/{doc_id}/summary").status_code == 404
         assert client.get("/documents").json() == []
 
     with closing(sqlite3.connect(test_db)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 0
+
+
+def test_get_summary_endpoint_all_states_and_never_calls_llm(
+    isolated_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_db, _ = isolated_env
+    llm_calls = 0
+
+    def _counting_llm(
+        messages: list[dict[str, str]],
+        temperature: float = 0.0,
+        timeout: float | None = None,
+    ) -> llm.ChatResult:
+        nonlocal llm_calls
+        llm_calls += 1
+        return _chat_result("Stored summary.")
+
+    monkeypatch.setattr(llm, "generate_chat", _counting_llm)
+
+    with TestClient(app) as client:
+        doc_id = client.post(
+            "/documents",
+            json={"title": "Summary States", "text": "Kestrel uses CryoGel-42."},
+        ).json()["doc_id"]
+        assert llm_calls == 1
+
+        # done state
+        r_done = client.get(f"/documents/{doc_id}/summary")
+        assert r_done.status_code == 200
+        assert r_done.json()["status"] == "done"
+        assert r_done.json()["summary"] == "Stored summary."
+        assert r_done.json()["summary_is_partial"] is False
+        assert r_done.json()["processing_error"] is None
+        assert "text" not in r_done.json()
+
+        # pending, processing, and failed states
+        for state, expected_err in (
+            ("pending", None),
+            ("processing", None),
+            ("failed", "Summary failed."),
+        ):
+            with closing(sqlite3.connect(test_db)) as conn:
+                with conn:
+                    conn.execute(
+                        "UPDATE documents SET status = ?, summary = NULL, processing_error = ? WHERE id = ?",
+                        (state, expected_err, doc_id),
+                    )
+            r_state = client.get(f"/documents/{doc_id}/summary")
+            assert r_state.status_code == 200
+            body = r_state.json()
+            assert body["doc_id"] == doc_id
+            assert body["status"] == state
+            assert body["summary"] is None
+            assert body["processing_error"] == expected_err
+
+        # Unknown and deleted documents return 404.
+        assert client.get("/documents/unknown-doc/summary").status_code == 404
+        assert client.delete(f"/documents/{doc_id}").status_code == 204
+        assert client.get(f"/documents/{doc_id}/summary").status_code == 404
+
+        # GET /documents/{doc_id}/summary never invoked the LLM.
+        assert llm_calls == 1

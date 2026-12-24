@@ -48,7 +48,13 @@ def isolated_env(
     monkeypatch.setenv(db.DB_PATH_ENV_VAR, str(test_db))
     monkeypatch.setenv(vector_store.CHROMA_DIR_ENV_VAR, str(test_chroma))
     monkeypatch.setattr(embeddings, "embed_texts", _mock_embed_texts)
-    monkeypatch.setattr(llm, "generate", lambda prompt: "Fake summary response.")
+    monkeypatch.setattr(
+        llm,
+        "generate_chat",
+        lambda messages, temperature=0.0, timeout=None: llm.ChatResult(
+            text="Fake summary response.", provider="ollama", model="qwen2.5:1.5b"
+        ),
+    )
     vector_store.reset_cache()
     try:
         yield test_db, test_chroma
@@ -98,10 +104,10 @@ def test_delete_document_removes_from_both_stores_and_blocks_search_and_rag(
             == {"results": []}
         )
 
-        def _no_llm(prompt: str) -> str:
+        def _no_llm(messages: object, temperature: float = 0.0, timeout: float | None = None) -> llm.ChatResult:
             raise AssertionError("LLM must not be called after all documents are deleted")
 
-        monkeypatch.setattr(llm, "generate", _no_llm)
+        monkeypatch.setattr(llm, "generate_chat", _no_llm)
         r_ask = client.post("/ask", json={"question": "What cooling fluid is used?"})
         assert r_ask.status_code == 200
         assert r_ask.json() == {"answer": rag.NOT_FOUND_ANSWER, "sources": []}
@@ -143,8 +149,12 @@ def test_delete_multi_document_isolation(
 
         monkeypatch.setattr(
             llm,
-            "generate",
-            lambda prompt: "Terrace B grows Blue Lantern orchids. [1]",
+            "generate_chat",
+            lambda messages, temperature=0.0, timeout=None: llm.ChatResult(
+                text="Terrace B grows Blue Lantern orchids. [1]",
+                provider="ollama",
+                model="qwen2.5:1.5b",
+            ),
         )
         ask_res = client.post(
             "/ask", json={"question": "Which orchid grows on Terrace B?"}
@@ -385,12 +395,16 @@ def test_llm_generation_does_not_hold_storage_lock(
         ask_started = threading.Event()
         release_llm = threading.Event()
 
-        def _slow_fake_llm(prompt: str) -> str:
+        def _slow_fake_llm(messages: object, temperature: float = 0.0, timeout: float | None = None) -> llm.ChatResult:
             ask_started.set()
             assert release_llm.wait(timeout=5)
-            return "Kestrel uses CryoGel-42. [1]"
+            return llm.ChatResult(
+                text="Kestrel uses CryoGel-42. [1]",
+                provider="ollama",
+                model="qwen2.5:1.5b",
+            )
 
-        monkeypatch.setattr(llm, "generate", _slow_fake_llm)
+        monkeypatch.setattr(llm, "generate_chat", _slow_fake_llm)
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             ask_future = executor.submit(

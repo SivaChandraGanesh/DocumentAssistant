@@ -27,8 +27,8 @@ DocumentAssistant/
 ├── db.py            # Canonical SQLite store (documents, chunks, pending_delete, chroma_indexed; no vectors)
 ├── vector_store.py  # Persistent ChromaDB vector store ('chunks', cosine, doc_id:chunk_index IDs)
 ├── search.py        # ChromaDB semantic retrieval + optional doc_id filter + cosine math helper
-├── llm.py           # Local Ollama HTTP client (/api/generate, temperature=0.0, timeouts)
-├── summary.py       # Bounded local AI document summarization (qwen2.5:1.5b, single call)
+├── llm.py           # Common /v1/chat/completions client (local Ollama default + disabled OpenAI)
+├── summary.py       # Bounded chat summarization (temperature=0.2, single call)
 ├── rag.py           # Numbered grounding prompt, overlap dedup, citation validation, answer()
 └── tests/           # Pytest unit and integration suites
 ```
@@ -90,18 +90,22 @@ You can also disable Ollama cloud features permanently in `%USERPROFILE%\.ollama
 
 Restart Ollama after applying `OLLAMA_NO_CLOUD=1` or updating `server.json` so its server log reports `Ollama cloud disabled: true`.
 
-In addition, `llm.py` enforces strict local-only safeguards:
-- Only approved loopback hosts (`127.0.0.1`, `localhost`, `::1`) are allowed in `OLLAMA_BASE_URL` (embedded credentials, paths, queries, fragments, and external hosts are rejected).
-- HTTP proxies (`ProxyHandler({})`) and HTTP redirects (`_NoRedirectHandler`) are completely disabled.
-- Cloud/remote Ollama model tags (such as `*:cloud` or `*-cloud`) are rejected.
+In addition, `llm.py` uses one OpenAI-compatible `/v1/chat/completions` chat interface (`generate_chat(messages, temperature=0.0)`) and enforces strict safeguards:
+- Defaults to free local Ollama (`LLM_PROVIDER=ollama`, `LLM_BASE_URL=http://127.0.0.1:11434/v1`, `LLM_MODEL=qwen2.5:1.5b`); only loopback hosts (`127.0.0.1`, `localhost`, `::1`) are allowed, cloud tags (`*:cloud`, `*-cloud`) are rejected, and API keys are never sent to Ollama.
+- Hosted OpenAI support (`LLM_PROVIDER=openai`) is **disabled by default** (`LLM_ALLOW_HOSTED=false`). Enabling it requires both `LLM_ALLOW_HOSTED=true` and `LLM_API_KEY`, and restricts requests strictly to `https://api.openai.com/v1`. No automatic fallback exists between providers.
+- HTTP proxies (`ProxyHandler({})`) and HTTP redirects (`_NoRedirectHandler`) are disabled for all requests, with zero hidden retries.
+- Prompt, completion, and total token counts are returned in `ChatResult` and logged via `logger.info` when provided by the server (never logging prompts, document text, or credentials).
 
-6. **Environment Variable Configuration**: Copy `.env.example` to `.env` (or export variables in your shell). Never commit `.env` or real credentials.
+6. **Environment Variable Configuration**: Copy `.env.example` to `.env` (or export variables in your shell). Never commit `.env` or real credentials. (The older `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, and `OLLAMA_TIMEOUT_SECONDS` variables were replaced by the unified `LLM_*` variables below.)
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Local loopback Ollama HTTP API base URL |
-| `OLLAMA_MODEL` | `qwen2.5:1.5b` | Local Ollama model identifier (cloud tags blocked) |
-| `OLLAMA_TIMEOUT_SECONDS` | `120` | Request timeout for LLM generation |
+| `LLM_PROVIDER` | `ollama` | Chat provider (`ollama` or `openai`) |
+| `LLM_MODEL` | `qwen2.5:1.5b` (Ollama) / `gpt-4o-mini` (OpenAI) | Model identifier (cloud tags blocked on Ollama) |
+| `LLM_BASE_URL` | `http://127.0.0.1:11434/v1` (Ollama) / `https://api.openai.com/v1` (OpenAI) | OpenAI-compatible base URL |
+| `LLM_TIMEOUT_SECONDS` | `120` | Bounded HTTP request timeout |
+| `LLM_ALLOW_HOSTED` | `false` | Must be `true` to allow `LLM_PROVIDER=openai` |
+| `LLM_API_KEY` | *(unset)* | Required only for `openai`; never sent to Ollama |
 | `OLLAMA_NO_CLOUD` | `1` (set on Ollama service) | Disables Ollama cloud features (remote inference & web search) |
 | `DOCUMENT_ASSISTANT_DB_PATH` | `data/documents.db` | Optional SQLite database file override |
 | `DOCUMENT_ASSISTANT_CHROMA_DIR` | `data/chroma` | Optional ChromaDB storage directory override |
@@ -124,6 +128,7 @@ In addition, `llm.py` enforces strict local-only safeguards:
 | `POST` | `/documents/upload` | Uploads `.txt`/`.md`/`.pdf` (`<= 5 MB`), extracts, chunks, embeds, indexes, and summarizes synchronously (`201`) |
 | `GET` | `/documents` | Lists metadata, `status`, `summary`, `summary_is_partial`, and `processing_error` newest-first (no full text) (`200`) |
 | `GET` | `/documents/{doc_id}` | Returns `doc_id`, `title`, full `text`, `created_at`, `status`, `summary`, `summary_is_partial`, and `processing_error` (`200` or `404`) |
+| `GET` | `/documents/{doc_id}/summary` | Returns stored `status`, `summary`, `summary_is_partial`, and `processing_error` without invoking the LLM (`200` or `404`) |
 | `POST` | `/documents/{doc_id}/process` | Retries incomplete indexing/summarization (`200`, `400`, `404`, `409`, `502`, `503`) |
 | `GET` | `/documents/{doc_id}/chunks` | Returns ordered chunks (`chunk_index`, `text`, `start_char`, `end_char`) (`200` or `404`) |
 | `DELETE` | `/documents/{doc_id}` | Deletes a document from ChromaDB and SQLite with pending-delete recovery (`204`, `404`, or `503`) |

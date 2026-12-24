@@ -390,6 +390,18 @@ def get_document(doc_id: str) -> dict[str, object]:
     }
 
 
+@app.get("/documents/{doc_id}/summary")
+def get_document_summary(doc_id: str) -> dict[str, object]:
+    """Return stored processing status and summary without invoking LLM inference."""
+    document = db.get_document(doc_id)
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document with ID '{doc_id}' was not found.",
+        )
+    return _document_summary_response(document)
+
+
 @app.post("/documents/{doc_id}/process")
 def process_document(doc_id: str) -> dict[str, object]:
     """Retry vector indexing (if needed) and local AI summary generation."""
