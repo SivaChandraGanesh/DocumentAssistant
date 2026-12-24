@@ -20,7 +20,7 @@ A beginner-friendly, fully local Retrieval-Augmented Generation (RAG) backend bu
 
 ```text
 DocumentAssistant/
-├── main.py          # FastAPI app, lifespan sync/recovery, endpoints, HTTP error mapping
+├── main.py          # FastAPI app, lifespan init/pending-delete cleanup, endpoints, HTTP error mapping
 ├── extract.py       # .txt / .md UTF-8 decoding and pypdf multi-page PDF text extraction
 ├── chunking.py      # Deterministic sliding-window character chunker (size=1000, overlap=200)
 ├── embeddings.py    # Lazy-loaded CPU SentenceTransformer (all-MiniLM-L6-v2, 384-D)
@@ -40,7 +40,7 @@ DocumentAssistant/
 - **Language**: Python 3.11+
 - **API & Validation**: FastAPI, Uvicorn, Pydantic, `python-multipart`
 - **Extraction**: `pypdf`
-- **Storage & Vector DB**: Built-in `sqlite3`, `chromadb`
+- **Storage, Queue & Vector DB**: Built-in `sqlite3` (WAL), Redis Streams (`redis` / Docker Compose `redis:7-alpine`), `chromadb` (HTTP server mode for multi-process runtime)
 - **Embeddings & Math**: `sentence-transformers` (`all-MiniLM-L6-v2`), PyTorch (CPU), NumPy
 - **Local LLM Runtime**: Ollama (`qwen2.5:1.5b` default)
 - **Testing**: Pytest, `httpx` (`TestClient`)
@@ -121,26 +121,54 @@ In addition, `llm.py` uses one OpenAI-compatible `/v1/chat/completions` chat int
 | `WORKER_POLL_BLOCK_MS` | `1000` | Redis `XREADGROUP` poll wait in milliseconds |
 | `WORKER_RECONCILE_INTERVAL_SECONDS` | `10.0` | Interval for sweeping unqueued SQLite `pending` rows |
 
-### Running Redis, Chroma HTTP, API, and Background Worker
+### Running Redis, Chroma HTTP, Ollama, API, and Background Worker
 
-Multi-process runtime (API + worker) requires local Redis and one Chroma HTTP server owning `data/chroma`:
+Multi-process runtime (API + worker) requires local Redis, one Chroma HTTP server owning `data/chroma`, and cloud-disabled Ollama. Set the **same** database path, Chroma endpoint, and Redis namespace in **both** the API and worker PowerShell terminals (new terminals do not inherit `$env:...` variables from other windows):
 
 ```powershell
 # 1. Start local Redis (AOF persistence, localhost-only port, 128 MB cap)
 docker compose up -d redis
 
-# 2. Start single Chroma HTTP server owning data/chroma (uses installed chromadb CLI)
+# 2. Terminal 1 — Start single Chroma HTTP server owning data/chroma (uses installed chromadb CLI)
 .\.venv\Scripts\chroma.exe run --host 127.0.0.1 --port 8001 --path data/chroma
 
-# 3. Start the API (in a separate terminal)
-$env:CHROMA_SERVER_URL = "http://127.0.0.1:8001"
-.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000
+# 3. Terminal 2 — Start local cloud-disabled Ollama (free local inference only)
+$env:OLLAMA_NO_CLOUD = "1"
+ollama serve
 
-# 4. Start the single background worker (in a separate terminal)
+# 4. Terminal 3 — Start the API (hosted inference stays disabled by default)
+$env:DOCUMENT_ASSISTANT_DB_PATH = "$PWD\data\documents.db"
 $env:CHROMA_SERVER_URL = "http://127.0.0.1:8001"
+$env:REDIS_URL = "redis://127.0.0.1:6379/0"
+$env:REDIS_STREAM_NAME = "document_jobs"
+$env:REDIS_CONSUMER_GROUP = "document_workers"
+$env:LLM_PROVIDER = "ollama"
+$env:LLM_MODEL = "qwen2.5:1.5b"
+$env:LLM_BASE_URL = "http://127.0.0.1:11434/v1"
+$env:LLM_ALLOW_HOSTED = "false"
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1
+
+# 5. Terminal 4 — Start the single background worker (same DB, Chroma, and Redis namespace)
+$env:DOCUMENT_ASSISTANT_DB_PATH = "$PWD\data\documents.db"
+$env:CHROMA_SERVER_URL = "http://127.0.0.1:8001"
+$env:REDIS_URL = "redis://127.0.0.1:6379/0"
+$env:REDIS_STREAM_NAME = "document_jobs"
+$env:REDIS_CONSUMER_GROUP = "document_workers"
+$env:REDIS_CONSUMER_NAME = "worker-1"
+$env:LLM_PROVIDER = "ollama"
+$env:LLM_MODEL = "qwen2.5:1.5b"
+$env:LLM_BASE_URL = "http://127.0.0.1:11434/v1"
+$env:LLM_ALLOW_HOSTED = "false"
+# Optional once all-MiniLM-L6-v2 is cached locally:
+# $env:HF_HUB_OFFLINE = "1"
+# $env:TRANSFORMERS_OFFLINE = "1"
 .\.venv\Scripts\python.exe worker.py
+```
 
-# Stop local Redis (preserves named volume)
+Clean shutdown (preserves user databases in `data/` and the Redis named Docker volume):
+
+```powershell
+# Press Ctrl+C in the worker, API, Ollama, and Chroma terminals, then stop Redis:
 docker compose stop redis
 ```
 
@@ -232,7 +260,7 @@ Run the complete Pytest suite (uses isolated SQLite & ChromaDB directories and c
 ## Consistency, Limitations, and RAG Failure Modes
 
 - **SQLite / ChromaDB consistency & deletion recovery**: SQLite and ChromaDB do not share one atomic transaction.
-  - **Ingestion**: SQLite stores canonical document and chunk text (no embeddings) with `chroma_indexed = 0`; ChromaDB stores embeddings with ID `doc_id:chunk_index` and marks `chroma_indexed = 1`. Outages return `HTTP 503` without losing SQLite text. If `data/chroma` is deleted or out of sync, startup/search reconciliation removes stale IDs and re-embeds only missing active chunks locally via `all-MiniLM-L6-v2` (no paid API required).
+  - **Ingestion**: `POST /documents` and `POST /documents/upload` persist canonical SQLite state (`status="pending"`, staged `raw_bytes` for uploads) and return `HTTP 202` immediately. If Redis is temporarily unreachable after SQLite commit, the durable `pending` record is swept and re-enqueued by `worker.py`. Worker indexing stores vectors in ChromaDB under `doc_id:chunk_index` and marks `chroma_indexed = 1`; transient embedding/Chroma outages retry up to `WORKER_MAX_ATTEMPTS` before marking `status="failed"`. If `data/chroma` is deleted or out of sync, startup/search reconciliation removes stale IDs and re-embeds only missing eligible chunks locally via `all-MiniLM-L6-v2` (no paid API required).
   - **Deletion**: `DELETE /documents/{doc_id}` records `pending_delete = 1` in SQLite first (immediately hiding the document from reads, search, and RAG), calls `collection.delete(where={"doc_id": doc_id})`, verifies zero ChromaDB entries remain, and then removes the SQLite chunks and document row (`HTTP 204`). Failures return `HTTP 503` and retain `pending_delete = 1` so retries and restarts finish cleanup without resurrecting deleted data.
   - **Processing lifecycle & async extraction**: `POST /documents` and `POST /documents/upload` persist `pending` immediately (`HTTP 202`, `attempts: 0`, no `character_count` before extraction); uploaded file bytes are staged in SQLite `raw_bytes` and cleared only after canonical `text` commits. Invalid/encrypted/blank PDFs or bad UTF-8 `.txt`/`.md` files are discovered asynchronously by `worker.py` and transition to `status: "failed"` with a safe `processing_error` rather than failing the upload request or disappearing silently. `pending_delete` is tracked separately from `status`.
   - **Ordinary search & API startup**: Neither API startup (`db.init_db(sync_vectors=False)`) nor `POST /search` processes or embeds unindexed `pending` uploads, and API restarts never mark a live worker's `processing` row as `failed`. Documents already indexed (`chroma_indexed = 1`) whose summary generation fails remain searchable.
