@@ -1,8 +1,11 @@
 """Unit and persistence tests for ChromaDB vector_store.py."""
 
 import math
+import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 
 import chromadb
 import numpy as np
@@ -153,23 +156,35 @@ def test_incompatible_dimensions_and_non_finite_vectors_rejected(
 
 
 def test_directory_recovery_recreates_missing_store(chroma_dir: Path) -> None:
-    vector_store.upsert_chunks(
-        [
-            {
-                "doc_id": "d1",
-                "chunk_index": 0,
-                "title": "T1",
-                "text": "Some text",
-                "start_char": 0,
-                "end_char": 9,
-                "embedding": _unit_vec({0: 1.0}),
-            }
-        ]
+    # Populate ChromaDB in an isolated subprocess so the OS guarantees all
+    # Rust/SQLite handles on chroma.sqlite3 are closed before directory deletion.
+    repo_root = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env[vector_store.CHROMA_DIR_ENV_VAR] = str(chroma_dir)
+    env["PYTHONPATH"] = str(repo_root)
+    populate_code = (
+        "import vector_store; "
+        "vec = [1.0] + [0.0] * 383; "
+        "vector_store.upsert_chunks([{"
+        "'doc_id': 'd1', 'chunk_index': 0, 'title': 'T1', "
+        "'text': 'Some text', 'start_char': 0, 'end_char': 9, 'embedding': vec"
+        "}]); "
+        "assert vector_store.get_indexed_count() == 1; "
+        "vector_store.reset_cache()"
     )
-    assert vector_store.get_indexed_count() == 1
+    completed = subprocess.run(
+        [sys.executable, "-c", populate_code],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    assert completed.returncode == 0
+    assert (chroma_dir / "chroma.sqlite3").exists()
 
-    # Simulate deleting the ChromaDB directory while client is reset.
-    vector_store.reset_cache()
+    # Delete the ChromaDB directory cleanly now that the owning process exited.
     shutil.rmtree(chroma_dir)
     assert not chroma_dir.exists()
 
