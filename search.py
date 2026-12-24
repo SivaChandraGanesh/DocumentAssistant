@@ -56,7 +56,7 @@ def _ensure_index_ready(
     db_path: Path | str | None = None,
     persist_directory: Path | str | None = None,
 ) -> bool:
-    """Finish pending deletes, recover missing vectors, and report if chunks exist."""
+    """Finish pending deletes and recover missing indexed vectors without processing pending uploads."""
     db.finalize_pending_deletions(
         db_path=db_path,
         persist_directory=persist_directory,
@@ -65,28 +65,35 @@ def _ensure_index_ready(
     if doc_id is not None and not db.is_document_active(doc_id, db_path=db_path):
         return False
 
-    pending_index = db.count_pending_vector_index(db_path=db_path)
-    active_count = db.count_active_chunks(db_path=db_path)
-    indexed_count = vector_store.get_indexed_count(persist_directory=persist_directory)
-    needs_sync = pending_index > 0 or active_count != indexed_count
+    pending_non_pending = db.count_pending_vector_index(
+        db_path=db_path,
+        include_pending=False,
+    )
+    indexed_sql_count = db.count_active_indexed_chunks(db_path=db_path)
+    chroma_count = vector_store.get_indexed_count(persist_directory=persist_directory)
+    needs_sync = pending_non_pending > 0 or indexed_sql_count != chroma_count
 
     if not needs_sync and doc_id is not None:
-        active_doc_count = db.count_active_chunks(doc_id=doc_id, db_path=db_path)
-        indexed_doc_count = vector_store.get_indexed_count(
+        indexed_sql_doc_count = db.count_active_indexed_chunks(
+            doc_id=doc_id,
+            db_path=db_path,
+        )
+        chroma_doc_count = vector_store.get_indexed_count(
             doc_id=doc_id,
             persist_directory=persist_directory,
         )
-        needs_sync = active_doc_count != indexed_doc_count
+        needs_sync = indexed_sql_doc_count != chroma_doc_count
 
     if needs_sync:
         db.sync_vector_index(
             db_path=db_path,
             persist_directory=persist_directory,
+            include_pending=False,
         )
 
     if doc_id is not None:
-        return db.count_active_chunks(doc_id=doc_id, db_path=db_path) > 0
-    return active_count > 0
+        return db.count_active_indexed_chunks(doc_id=doc_id, db_path=db_path) > 0
+    return db.count_active_indexed_chunks(db_path=db_path) > 0
 
 
 def _check_canonical_consistency(
@@ -191,6 +198,7 @@ def search(
             db.sync_vector_index(
                 db_path=db_path,
                 persist_directory=persist_directory,
+                include_pending=False,
             )
             if doc_id is not None and not db.is_document_active(doc_id, db_path=db_path):
                 return []

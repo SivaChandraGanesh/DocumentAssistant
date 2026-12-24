@@ -18,8 +18,10 @@ import db
 import embeddings
 import llm
 from main import app
+import queue_store
 import rag
 import search
+from tests.fake_queue import FakeRedisStream, drain_queue
 import vector_store
 
 
@@ -45,9 +47,11 @@ def isolated_env(
 ) -> tuple[Path, Path]:
     test_db = tmp_path / "delete_test.db"
     test_chroma = tmp_path / "delete_chroma"
+    fake_redis = FakeRedisStream()
     monkeypatch.setenv(db.DB_PATH_ENV_VAR, str(test_db))
     monkeypatch.setenv(vector_store.CHROMA_DIR_ENV_VAR, str(test_chroma))
     monkeypatch.setattr(embeddings, "embed_texts", _mock_embed_texts)
+    monkeypatch.setattr(queue_store, "_get_client", lambda client=None: client or fake_redis)
     monkeypatch.setattr(
         llm,
         "generate_chat",
@@ -60,6 +64,10 @@ def isolated_env(
         yield test_db, test_chroma
     finally:
         vector_store.reset_cache()
+
+
+def _drain() -> list[tuple[str, str]]:
+    return drain_queue(queue_store._get_client())
 
 
 def test_delete_document_removes_from_both_stores_and_blocks_search_and_rag(
@@ -78,8 +86,10 @@ def test_delete_document_removes_from_both_stores_and_blocks_search_and_rag(
                 )
             },
         )
-        assert r_upload.status_code == 201
+        assert r_upload.status_code == 202
+        assert r_upload.json()["status"] == "pending"
         doc_id = r_upload.json()["doc_id"]
+        assert _drain() == [(doc_id, "done")]
 
         # Exists in both SQLite and ChromaDB using doc_id:chunk_index format.
         assert db.get_document(doc_id) is not None
@@ -135,6 +145,7 @@ def test_delete_multi_document_isolation(
         )
         first_id = r_first.json()["doc_id"]
         second_id = r_second.json()["doc_id"]
+        assert dict(_drain()) == {first_id: "done", second_id: "done"}
         assert len(vector_store.get_indexed_ids()) >= 3
 
         assert client.delete(f"/documents/{first_id}").status_code == 204
@@ -174,6 +185,7 @@ def test_partial_failure_chroma_delete_failure_and_retry(
             "/documents",
             json={"title": "Kestrel", "text": "Kestrel uses CryoGel-42 cooling fluid."},
         ).json()["doc_id"]
+        assert _drain() == [(doc_id, "done")]
 
         def _chroma_fail(doc_id: str, persist_directory: Path | str | None = None) -> None:
             raise vector_store.VectorStoreError("Simulated ChromaDB delete outage")
@@ -212,6 +224,7 @@ def test_partial_chroma_delete_blocks_success_until_retried(
             "/documents",
             json={"title": "Long", "text": "Kestrel cooling spec. " * 60},
         ).json()["doc_id"]
+        assert _drain() == [(doc_id, "done")]
         assert vector_store.get_indexed_count(doc_id=doc_id) == 2
 
         collection = vector_store.get_collection()
@@ -247,6 +260,7 @@ def test_sqlite_failure_after_chroma_delete_does_not_resurrect_on_sync(
             "/documents",
             json={"title": "Kestrel", "text": "Kestrel uses CryoGel-42."},
         ).json()["doc_id"]
+        assert _drain() == [(doc_id, "done")]
 
         def _sqlite_fail(doc_id: str, db_path: Path | str | None = None) -> None:
             raise db.DeletionError("Simulated SQLite finalization failure")
@@ -277,6 +291,7 @@ def test_pending_deletion_recovers_on_app_restart(
             "/documents",
             json={"title": "Crash Doc", "text": "Kestrel uses CryoGel-42."},
         ).json()["doc_id"]
+        assert _drain() == [(doc_id, "done")]
 
     # Simulate crash after recording pending_delete=1 but before ChromaDB cleanup.
     with closing(sqlite3.connect(test_db)) as conn:
@@ -311,6 +326,7 @@ def test_equal_count_drift_is_reconciled_and_never_leaks_stale_doc(
             "/documents",
             json={"title": "Keep 2", "text": "Terrace B grows Blue Lantern orchids."},
         ).json()["doc_id"]
+        assert dict(_drain()) == {d1: "done", d2: "done"}
 
     # Force equal-count drift: remove d1:0 and insert a stale ghost:0 (count stays 2 == 2).
     collection = vector_store.get_collection()
@@ -346,6 +362,7 @@ def test_concurrent_deletes_and_sync_do_not_resurrect_or_error(
             "/documents",
             json={"title": "Race Doc", "text": "Kestrel uses CryoGel-42."},
         ).json()["doc_id"]
+        assert _drain() == [(doc_id, "done")]
 
         def _do_delete(_: int) -> int:
             return client.delete(f"/documents/{doc_id}").status_code
@@ -362,6 +379,7 @@ def test_concurrent_deletes_and_sync_do_not_resurrect_or_error(
             "/documents",
             json={"title": "Sync Race", "text": "Terrace B grows Blue Lantern orchids."},
         ).json()["doc_id"]
+        assert _drain() == [(doc2_id, "done")]
 
         barrier = threading.Barrier(2)
 
@@ -391,6 +409,7 @@ def test_llm_generation_does_not_hold_storage_lock(
             "/documents",
             json={"title": "Kestrel", "text": "Kestrel uses CryoGel-42 cooling fluid."},
         ).json()["doc_id"]
+        assert _drain() == [(doc_id, "done")]
 
         ask_started = threading.Event()
         release_llm = threading.Event()

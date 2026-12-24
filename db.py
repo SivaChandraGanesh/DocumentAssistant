@@ -118,9 +118,11 @@ EXPECTED_DOCUMENT_COLUMNS: frozenset[str] = frozenset(
         "title",
         "filename",
         "text",
+        "raw_bytes",
         "created_at",
         "pending_delete",
         "status",
+        "attempts",
         "summary",
         "summary_is_partial",
         "processing_error",
@@ -132,8 +134,13 @@ EXPECTED_CHUNK_COLUMNS: frozenset[str] = frozenset(
 VALID_PROCESSING_STATUSES: frozenset[str] = frozenset(
     {"pending", "processing", "done", "failed"}
 )
+DEFAULT_MAX_ATTEMPTS = 3
 INTERRUPTED_PROCESSING_ERROR = (
     "Processing was interrupted before completion. "
+    "Retry via POST /documents/{doc_id}/process."
+)
+MAX_ATTEMPTS_EXHAUSTED_ERROR = (
+    "Processing failed after exhausting the configured retry limit. "
     "Retry via POST /documents/{doc_id}/process."
 )
 
@@ -300,19 +307,67 @@ def delete_document(
         return True
 
 
-def count_pending_vector_index(db_path: Path | str | None = None) -> int:
+def count_pending_vector_index(
+    db_path: Path | str | None = None,
+    include_pending: bool = True,
+) -> int:
     """Count active SQLite chunks that still need indexing into ChromaDB."""
     with _get_connection(db_path) as conn:
-        row = conn.execute(
-            """
-            SELECT COUNT(*) AS pending_count
-            FROM chunks AS c
-            INNER JOIN documents AS d ON d.id = c.doc_id
-            WHERE d.pending_delete = 0
-              AND c.chroma_indexed = 0
-            """
-        ).fetchone()
+        if include_pending:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS pending_count
+                FROM chunks AS c
+                INNER JOIN documents AS d ON d.id = c.doc_id
+                WHERE d.pending_delete = 0
+                  AND d.raw_bytes IS NULL
+                  AND c.chroma_indexed = 0
+                """
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS pending_count
+                FROM chunks AS c
+                INNER JOIN documents AS d ON d.id = c.doc_id
+                WHERE d.pending_delete = 0
+                  AND d.raw_bytes IS NULL
+                  AND d.status != 'pending'
+                  AND c.chroma_indexed = 0
+                """
+            ).fetchone()
     return int(row["pending_count"]) if row is not None else 0
+
+
+def count_active_indexed_chunks(
+    doc_id: str | None = None,
+    db_path: Path | str | None = None,
+) -> int:
+    """Count active SQLite chunks already marked indexed in ChromaDB."""
+    with _get_connection(db_path) as conn:
+        if doc_id is None:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS total_count
+                FROM chunks AS c
+                INNER JOIN documents AS d ON d.id = c.doc_id
+                WHERE d.pending_delete = 0
+                  AND c.chroma_indexed = 1
+                """
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS total_count
+                FROM chunks AS c
+                INNER JOIN documents AS d ON d.id = c.doc_id
+                WHERE d.pending_delete = 0
+                  AND c.chroma_indexed = 1
+                  AND c.doc_id = ?
+                """,
+                (doc_id,),
+            ).fetchone()
+    return int(row["total_count"]) if row is not None else 0
 
 
 def count_active_chunks(
@@ -420,8 +475,103 @@ def is_document_active(
     return doc_id in get_active_doc_ids([doc_id], db_path=db_path)
 
 
+def is_document_processing(
+    doc_id: str,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Return ``True`` if ``doc_id`` is active (not pending delete) and ``processing``."""
+    with _get_connection(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT 1
+            FROM documents
+            WHERE id = ?
+              AND pending_delete = 0
+              AND status = 'processing'
+            """,
+            (doc_id,),
+        ).fetchone()
+    return row is not None
+
+
+def get_pending_document_ids(db_path: Path | str | None = None) -> list[str]:
+    """Return active document IDs awaiting background processing, oldest first."""
+    with _get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id
+            FROM documents
+            WHERE pending_delete = 0
+              AND status = 'pending'
+            ORDER BY created_at ASC, rowid ASC
+            """
+        ).fetchall()
+    return [str(row["id"]) for row in rows]
+
+
+def get_document_raw_bytes(
+    doc_id: str,
+    db_path: Path | str | None = None,
+) -> bytes | None:
+    """Return staged uploaded bytes for an active document, or ``None`` if cleared."""
+    with _get_connection(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT raw_bytes
+            FROM documents
+            WHERE id = ?
+              AND pending_delete = 0
+            """,
+            (doc_id,),
+        ).fetchone()
+    if row is None or row["raw_bytes"] is None:
+        return None
+    return bytes(row["raw_bytes"])
+
+
 def get_active_chunks(db_path: Path | str | None = None) -> list[dict[str, str | int]]:
     """Return canonical chunk text and metadata for all non-deleted documents."""
+    with _get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                c.doc_id,
+                d.title,
+                d.status,
+                (d.raw_bytes IS NOT NULL) AS has_raw_bytes,
+                c.chunk_index,
+                c.text,
+                c.start_char,
+                c.end_char,
+                c.chroma_indexed
+            FROM chunks AS c
+            INNER JOIN documents AS d ON d.id = c.doc_id
+            WHERE d.pending_delete = 0
+            ORDER BY c.doc_id ASC, c.chunk_index ASC
+            """
+        ).fetchall()
+
+    return [
+        {
+            "doc_id": str(row["doc_id"]),
+            "title": str(row["title"]),
+            "status": str(row["status"]),
+            "has_raw_bytes": int(row["has_raw_bytes"]),
+            "chunk_index": int(row["chunk_index"]),
+            "text": str(row["text"]),
+            "start_char": int(row["start_char"]),
+            "end_char": int(row["end_char"]),
+            "chroma_indexed": int(row["chroma_indexed"]),
+        }
+        for row in rows
+    ]
+
+
+def get_document_chunks_with_index_status(
+    doc_id: str,
+    db_path: Path | str | None = None,
+) -> list[dict[str, str | int]]:
+    """Return canonical chunks plus ``chroma_indexed`` for one active document."""
     with _get_connection(db_path) as conn:
         rows = conn.execute(
             """
@@ -435,9 +585,11 @@ def get_active_chunks(db_path: Path | str | None = None) -> list[dict[str, str |
                 c.chroma_indexed
             FROM chunks AS c
             INNER JOIN documents AS d ON d.id = c.doc_id
-            WHERE d.pending_delete = 0
-            ORDER BY c.doc_id ASC, c.chunk_index ASC
-            """
+            WHERE c.doc_id = ?
+              AND d.pending_delete = 0
+            ORDER BY c.chunk_index ASC
+            """,
+            (doc_id,),
         ).fetchall()
 
     return [
@@ -458,13 +610,17 @@ def sync_vector_index(
     db_path: Path | str | None = None,
     persist_directory: Path | str | None = None,
     batch_size: int = embeddings.DEFAULT_BATCH_SIZE,
+    include_pending: bool = True,
 ) -> int:
     """Reconcile ChromaDB with canonical SQLite state using exact ID-set checks.
 
     1. Finishes any pending deletions so deleted docs are never resurrected.
-    2. Removes stale/orphaned ChromaDB IDs absent from active SQLite chunks.
-    3. Regenerates local embeddings only for active chunks missing from ChromaDB
-       or marked ``chroma_indexed = 0``, upserts them, and marks them indexed.
+    2. Removes stale/orphaned ChromaDB IDs absent from eligible SQLite chunks.
+    3. Regenerates local embeddings only for eligible chunks missing from
+       ChromaDB or marked ``chroma_indexed = 0``, upserts them, and marks them
+       indexed. When ``include_pending=False``, unindexed ``pending`` uploads
+       are left for the background worker while already-indexed retried docs
+       keep their vectors intact.
     """
     if batch_size <= 0:
         raise ValueError("batch_size must be greater than 0.")
@@ -476,11 +632,20 @@ def sync_vector_index(
         )
 
         active_chunks = get_active_chunks(db_path=db_path)
+        eligible_chunks = [
+            item
+            for item in active_chunks
+            if int(item["chroma_indexed"]) == 1
+            or (
+                int(item["has_raw_bytes"]) == 0
+                and (include_pending or str(item["status"]) != "pending")
+            )
+        ]
         expected_ids = {
             vector_store.format_chunk_id(
                 str(item["doc_id"]), int(item["chunk_index"])
             )
-            for item in active_chunks
+            for item in eligible_chunks
         }
         existing_ids = vector_store.get_indexed_ids(persist_directory=persist_directory)
 
@@ -493,7 +658,7 @@ def sync_vector_index(
 
         chunks_to_index = [
             item
-            for item in active_chunks
+            for item in eligible_chunks
             if vector_store.format_chunk_id(
                 str(item["doc_id"]), int(item["chunk_index"])
             )
@@ -542,9 +707,14 @@ def sync_vector_index(
 def init_db(
     db_path: Path | str | None = None,
     persist_directory: Path | str | None = None,
-    sync_vectors: bool = True,
+    sync_vectors: bool = False,
 ) -> None:
-    """Initialize SQLite tables (if missing), recover interrupted status, and sync ChromaDB."""
+    """Initialize SQLite tables (if missing) and validate schema compatibility.
+
+    Deliberately does NOT mark ``processing`` documents as failed or process
+    ``pending`` uploads: only the exclusively locked background worker may
+    reclaim interrupted ``processing`` records.
+    """
     resolved_path = resolve_db_path(db_path)
     resolved_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -557,10 +727,12 @@ def init_db(
                     title TEXT NOT NULL,
                     filename TEXT,
                     text TEXT NOT NULL,
+                    raw_bytes BLOB,
                     created_at TEXT NOT NULL,
                     pending_delete INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'pending'
                         CHECK (status IN ('pending', 'processing', 'done', 'failed')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
                     summary TEXT,
                     summary_is_partial INTEGER NOT NULL DEFAULT 0,
                     processing_error TEXT
@@ -599,23 +771,57 @@ def init_db(
                     "before recreating or migrating the database."
                 )
 
-            # Mark any interrupted in-progress documents as failed so they can be retried cleanly.
-            conn.execute(
-                """
-                UPDATE documents
-                SET status = 'failed',
-                    processing_error = ?
-                WHERE pending_delete = 0
-                  AND status = 'processing'
-                """,
-                (INTERRUPTED_PROCESSING_ERROR,),
-            )
-
         if sync_vectors:
             sync_vector_index(
                 db_path=resolved_path,
                 persist_directory=persist_directory,
+                include_pending=False,
             )
+
+
+def reclaim_interrupted_processing(
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    db_path: Path | str | None = None,
+) -> dict[str, int]:
+    """Reclaim ``processing`` rows left behind by a crashed worker.
+
+    MUST only be called by the exclusively locked singleton background worker
+    before claiming jobs. Rows with remaining retry budget return to ``pending``
+    (preserving durable ``attempts``); exhausted rows become ``failed``.
+    """
+    if max_attempts <= 0:
+        raise ValueError("max_attempts must be greater than 0.")
+
+    with storage_lock:
+        with _get_connection(db_path) as conn:
+            failed_cursor = conn.execute(
+                """
+                UPDATE documents
+                SET status = 'failed',
+                    summary = NULL,
+                    summary_is_partial = 0,
+                    processing_error = ?
+                WHERE pending_delete = 0
+                  AND status = 'processing'
+                  AND attempts >= ?
+                """,
+                (INTERRUPTED_PROCESSING_ERROR, max_attempts),
+            )
+            requeued_cursor = conn.execute(
+                """
+                UPDATE documents
+                SET status = 'pending',
+                    processing_error = ?
+                WHERE pending_delete = 0
+                  AND status = 'processing'
+                  AND attempts < ?
+                """,
+                (INTERRUPTED_PROCESSING_ERROR, max_attempts),
+            )
+            return {
+                "requeued": int(requeued_cursor.rowcount),
+                "failed": int(failed_cursor.rowcount),
+            }
 
 
 def _validate_processing_status(status: str) -> str:
@@ -629,13 +835,93 @@ def _validate_processing_status(status: str) -> str:
 
 def claim_document_for_processing(
     doc_id: str,
+    max_attempts: int | None = None,
     db_path: Path | str | None = None,
 ) -> tuple[str, dict[str, object] | None]:
-    """Atomically transition a pending/failed document into ``processing``.
+    """Atomically claim a ``pending`` document and increment ``attempts``.
 
     Returns ``(outcome, document)`` where ``outcome`` is one of:
     ``'not_found'``, ``'pending_delete'``, ``'already_done'``,
-    ``'in_progress'``, or ``'claimed'``.
+    ``'already_failed'``, ``'exhausted'``, ``'in_progress'``, or ``'claimed'``.
+    """
+    if max_attempts is not None and max_attempts <= 0:
+        raise ValueError("max_attempts must be greater than 0.")
+
+    with storage_lock:
+        with _get_connection(db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    id, title, filename, text, created_at, pending_delete,
+                    status, attempts, summary, summary_is_partial, processing_error
+                FROM documents
+                WHERE id = ?
+                """,
+                (doc_id,),
+            ).fetchone()
+            if row is None:
+                return "not_found", None
+            if int(row["pending_delete"]) == 1:
+                return "pending_delete", None
+
+            current_status = _validate_processing_status(str(row["status"]))
+            doc_dict = _row_to_document(row)
+            if current_status == "done":
+                return "already_done", doc_dict
+            if current_status == "failed":
+                return "already_failed", doc_dict
+            if current_status == "processing":
+                return "in_progress", doc_dict
+
+            attempts = int(row["attempts"])
+            if max_attempts is not None and attempts >= max_attempts:
+                conn.execute(
+                    """
+                    UPDATE documents
+                    SET status = 'failed',
+                        summary = NULL,
+                        summary_is_partial = 0,
+                        processing_error = ?
+                    WHERE id = ?
+                      AND pending_delete = 0
+                      AND status = 'pending'
+                    """,
+                    (MAX_ATTEMPTS_EXHAUSTED_ERROR, doc_id),
+                )
+                doc_dict["status"] = "failed"
+                doc_dict["summary"] = None
+                doc_dict["summary_is_partial"] = False
+                doc_dict["processing_error"] = MAX_ATTEMPTS_EXHAUSTED_ERROR
+                return "exhausted", doc_dict
+
+            conn.execute(
+                """
+                UPDATE documents
+                SET status = 'processing',
+                    attempts = attempts + 1,
+                    processing_error = NULL
+                WHERE id = ?
+                  AND pending_delete = 0
+                  AND status = 'pending'
+                """,
+                (doc_id,),
+            )
+            doc_dict["status"] = "processing"
+            doc_dict["attempts"] = attempts + 1
+            doc_dict["processing_error"] = None
+            return "claimed", doc_dict
+
+
+def reset_document_for_retry(
+    doc_id: str,
+    db_path: Path | str | None = None,
+) -> tuple[str, dict[str, object] | None]:
+    """Handle an explicit ``POST /documents/{doc_id}/process`` request.
+
+    Resets ``attempts = 0`` ONLY when transitioning a ``failed`` document back
+    to ``pending`` for a new user-initiated retry. Returns ``(outcome, doc)``:
+    ``'not_found'``, ``'pending_delete'``, ``'already_done'``, ``'in_progress'``,
+    ``'already_pending'``, or ``'reset'``.
     """
     with storage_lock:
         with _get_connection(db_path) as conn:
@@ -643,7 +929,7 @@ def claim_document_for_processing(
                 """
                 SELECT
                     id, title, filename, text, created_at, pending_delete,
-                    status, summary, summary_is_partial, processing_error
+                    status, attempts, summary, summary_is_partial, processing_error
                 FROM documents
                 WHERE id = ?
                 """,
@@ -660,21 +946,154 @@ def claim_document_for_processing(
                 return "already_done", doc_dict
             if current_status == "processing":
                 return "in_progress", doc_dict
+            if current_status == "pending":
+                return "already_pending", doc_dict
 
             conn.execute(
                 """
                 UPDATE documents
-                SET status = 'processing',
+                SET status = 'pending',
+                    attempts = 0,
                     processing_error = NULL
                 WHERE id = ?
                   AND pending_delete = 0
-                  AND status IN ('pending', 'failed')
+                  AND status = 'failed'
                 """,
                 (doc_id,),
             )
-            doc_dict["status"] = "processing"
+            doc_dict["status"] = "pending"
+            doc_dict["attempts"] = 0
             doc_dict["processing_error"] = None
-            return "claimed", doc_dict
+            return "reset", doc_dict
+
+
+def defer_document_retry(
+    doc_id: str,
+    error_message: str,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Return a transiently failed ``processing`` doc to ``pending`` without resetting attempts."""
+    with storage_lock:
+        with _get_connection(db_path) as conn:
+            cursor = conn.execute(
+                """
+                UPDATE documents
+                SET status = 'pending',
+                    processing_error = ?
+                WHERE id = ?
+                  AND pending_delete = 0
+                  AND status = 'processing'
+                """,
+                (error_message, doc_id),
+            )
+            return cursor.rowcount == 1
+
+
+def save_extracted_text_and_chunks(
+    doc_id: str,
+    text: str,
+    chunks: Sequence[Mapping[str, object]],
+    db_path: Path | str | None = None,
+) -> bool:
+    """Persist canonical extracted ``text`` and chunks first, then clear ``raw_bytes``."""
+    with storage_lock:
+        # Transaction 1: commit canonical text and chunks before removing staged bytes.
+        with _get_connection(db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT pending_delete, status
+                FROM documents
+                WHERE id = ?
+                """,
+                (doc_id,),
+            ).fetchone()
+            if row is None or int(row["pending_delete"]) == 1 or str(row["status"]) != "processing":
+                return False
+
+            conn.execute(
+                """
+                UPDATE documents
+                SET text = ?
+                WHERE id = ?
+                  AND pending_delete = 0
+                  AND status = 'processing'
+                """,
+                (text, doc_id),
+            )
+            if chunks:
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO chunks (
+                        doc_id, chunk_index, text, start_char, end_char, chroma_indexed
+                    )
+                    VALUES (?, ?, ?, ?, ?, 0)
+                    """,
+                    [
+                        (
+                            doc_id,
+                            chunk["chunk_index"],
+                            chunk["text"],
+                            chunk["start_char"],
+                            chunk["end_char"],
+                        )
+                        for chunk in chunks
+                    ],
+                )
+
+        # Transaction 2: clear staged raw bytes only after canonical text committed.
+        with _get_connection(db_path) as conn:
+            cursor = conn.execute(
+                """
+                UPDATE documents
+                SET raw_bytes = NULL
+                WHERE id = ?
+                  AND pending_delete = 0
+                  AND status = 'processing'
+                """,
+                (doc_id,),
+            )
+            return cursor.rowcount == 1
+
+
+def ensure_document_chunks(
+    doc_id: str,
+    chunks: Sequence[Mapping[str, object]],
+    db_path: Path | str | None = None,
+) -> bool:
+    """Idempotently insert missing canonical chunk rows for an active processing doc."""
+    with storage_lock:
+        with _get_connection(db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT pending_delete, status
+                FROM documents
+                WHERE id = ?
+                """,
+                (doc_id,),
+            ).fetchone()
+            if row is None or int(row["pending_delete"]) == 1 or str(row["status"]) != "processing":
+                return False
+
+            if chunks:
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO chunks (
+                        doc_id, chunk_index, text, start_char, end_char, chroma_indexed
+                    )
+                    VALUES (?, ?, ?, ?, ?, 0)
+                    """,
+                    [
+                        (
+                            doc_id,
+                            chunk["chunk_index"],
+                            chunk["text"],
+                            chunk["start_char"],
+                            chunk["end_char"],
+                        )
+                        for chunk in chunks
+                    ],
+                )
+            return True
 
 
 def complete_document_processing(
@@ -727,7 +1146,7 @@ def fail_document_processing(
 
 
 def _row_to_document(row: sqlite3.Row) -> dict[str, object]:
-    """Convert a SQLite documents row into a clean dictionary."""
+    """Convert a SQLite documents row into a clean dictionary (never includes raw_bytes)."""
     return {
         "doc_id": str(row["id"]),
         "title": str(row["title"]),
@@ -735,6 +1154,7 @@ def _row_to_document(row: sqlite3.Row) -> dict[str, object]:
         "text": str(row["text"]),
         "created_at": str(row["created_at"]),
         "status": _validate_processing_status(str(row["status"])),
+        "attempts": int(row["attempts"]),
         "summary": row["summary"],
         "summary_is_partial": bool(row["summary_is_partial"]),
         "processing_error": row["processing_error"],
@@ -746,11 +1166,12 @@ def save_document(
     title: str,
     text: str,
     filename: str | None = None,
+    raw_bytes: bytes | None = None,
     created_at: str | None = None,
     db_path: Path | str | None = None,
     chunks: Sequence[Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
-    """Insert a document (status='pending') and its canonical chunks atomically."""
+    """Insert a document (status='pending', attempts=0) and optional canonical chunks."""
     timestamp = created_at or _utc_now_iso()
     chunks_to_save = chunk_text(text) if chunks is None else chunks
 
@@ -759,12 +1180,12 @@ def save_document(
             conn.execute(
                 """
                 INSERT INTO documents (
-                    id, title, filename, text, created_at, pending_delete,
-                    status, summary, summary_is_partial, processing_error
+                    id, title, filename, text, raw_bytes, created_at, pending_delete,
+                    status, attempts, summary, summary_is_partial, processing_error
                 )
-                VALUES (?, ?, ?, ?, ?, 0, 'pending', NULL, 0, NULL)
+                VALUES (?, ?, ?, ?, ?, ?, 0, 'pending', 0, NULL, 0, NULL)
                 """,
-                (doc_id, title, filename, text, timestamp),
+                (doc_id, title, filename, text, raw_bytes, timestamp),
             )
             if chunks_to_save:
                 conn.executemany(
@@ -792,6 +1213,7 @@ def save_document(
         "filename": filename,
         "created_at": timestamp,
         "status": "pending",
+        "attempts": 0,
         "summary": None,
         "summary_is_partial": False,
         "processing_error": None,
@@ -808,7 +1230,7 @@ def get_document(
             """
             SELECT
                 id, title, filename, text, created_at,
-                status, summary, summary_is_partial, processing_error
+                status, attempts, summary, summary_is_partial, processing_error
             FROM documents
             WHERE id = ?
               AND pending_delete = 0
@@ -823,13 +1245,13 @@ def get_document(
 
 
 def list_documents(db_path: Path | str | None = None) -> list[dict[str, object]]:
-    """Return metadata, status, and summary for active documents newest-first (no full text)."""
+    """Return metadata, status, attempts, and summary for active documents newest-first."""
     with _get_connection(db_path) as conn:
         rows = conn.execute(
             """
             SELECT
                 id, title, created_at,
-                status, summary, summary_is_partial, processing_error
+                status, attempts, summary, summary_is_partial, processing_error
             FROM documents
             WHERE pending_delete = 0
             ORDER BY created_at DESC, rowid DESC
@@ -842,6 +1264,7 @@ def list_documents(db_path: Path | str | None = None) -> list[dict[str, object]]
             "title": str(row["title"]),
             "created_at": str(row["created_at"]),
             "status": _validate_processing_status(str(row["status"])),
+            "attempts": int(row["attempts"]),
             "summary": row["summary"],
             "summary_is_partial": bool(row["summary_is_partial"]),
             "processing_error": row["processing_error"],

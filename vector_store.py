@@ -55,6 +55,11 @@ def _resolve_server_url() -> str | None:
     return raw.rstrip("/")
 
 
+def is_http_mode() -> bool:
+    """Return True when ``CHROMA_SERVER_URL`` is configured for multi-process access."""
+    return _resolve_server_url() is not None
+
+
 def _client_key(
     persist_directory: Path | str | None = None,
 ) -> tuple[str, str, Path | None]:
@@ -501,11 +506,17 @@ def get_indexed_count(
         raise VectorStoreError("Failed to count indexed chunks in ChromaDB.") from exc
 
 
-def get_indexed_ids(persist_directory: Path | str | None = None) -> set[str]:
-    """Return the set of chunk IDs currently stored in ChromaDB."""
+def get_indexed_ids(
+    persist_directory: Path | str | None = None,
+    doc_id: str | None = None,
+) -> set[str]:
+    """Return indexed chunk IDs in ChromaDB, optionally filtered to one ``doc_id``."""
     collection = get_collection(persist_directory)
     try:
-        result = collection.get(include=[])
+        if doc_id is None:
+            result = collection.get(include=[])
+        else:
+            result = collection.get(where={"doc_id": doc_id}, include=[])
         return set(result.get("ids") or [])
     except Exception as exc:
         raise VectorStoreError("Failed to list indexed chunk IDs from ChromaDB.") from exc

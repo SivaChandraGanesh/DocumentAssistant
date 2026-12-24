@@ -1,12 +1,13 @@
-"""Unit and integration tests for processing lifecycle status and local AI summaries.
+"""Unit and integration tests for processing lifecycle status, retries, and summaries.
 
 Uses isolated temporary SQLite databases, temporary ChromaDB directories,
-deterministic fake embeddings, and mocked ``llm.generate`` calls. Live Ollama is
-not required for this automated suite.
+an in-memory fake Redis Streams queue, deterministic fake embeddings, and
+mocked ``llm.generate_chat`` calls. Live Ollama and Redis are not required.
 """
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import io
 from pathlib import Path
 import sqlite3
 import threading
@@ -15,15 +16,17 @@ from fastapi.testclient import TestClient
 import numpy as np
 import pypdf
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
-import io
 import pytest
 
 import db
 import embeddings
 import llm
 from main import app
+import queue_store
 import summary
+from tests.fake_queue import FakeRedisStream, drain_queue
 import vector_store
+import worker
 
 
 def _mock_embed_texts(texts: list[str], batch_size: int = 32) -> list[list[float]]:
@@ -67,17 +70,23 @@ def _build_pdf_bytes(text: str) -> bytes:
 @pytest.fixture()
 def isolated_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> tuple[Path, Path]:
+) -> tuple[Path, Path, FakeRedisStream]:
     test_db = tmp_path / "status_summary.db"
     test_chroma = tmp_path / "status_chroma"
+    fake_redis = FakeRedisStream()
     monkeypatch.setenv(db.DB_PATH_ENV_VAR, str(test_db))
     monkeypatch.setenv(vector_store.CHROMA_DIR_ENV_VAR, str(test_chroma))
     monkeypatch.setattr(embeddings, "embed_texts", _mock_embed_texts)
+    monkeypatch.setattr(queue_store, "_get_client", lambda client=None: client or fake_redis)
     vector_store.reset_cache()
     try:
-        yield test_db, test_chroma
+        yield test_db, test_chroma, fake_redis
     finally:
         vector_store.reset_cache()
+
+
+def _chat_result(text: str) -> llm.ChatResult:
+    return llm.ChatResult(text=text, provider="ollama", model="qwen2.5:1.5b")
 
 
 def test_select_summary_input_full_and_partial_long_document() -> None:
@@ -104,10 +113,6 @@ def test_select_summary_input_full_and_partial_long_document() -> None:
     assert "[Excerpt 1" in sample_long
     assert "[Excerpt 2" in sample_long
     assert "[Excerpt 3" in sample_long
-
-
-def _chat_result(text: str) -> llm.ChatResult:
-    return llm.ChatResult(text=text, provider="ollama", model="qwen2.5:1.5b")
 
 
 def test_summary_messages_fence_untrusted_content_and_bound_output(
@@ -139,9 +144,9 @@ def test_summary_messages_fence_untrusted_content_and_bound_output(
 
 
 def test_lifecycle_transitions_pending_processing_done_and_sqlite_validation(
-    isolated_env: tuple[Path, Path],
+    isolated_env: tuple[Path, Path, FakeRedisStream],
 ) -> None:
-    test_db, _ = isolated_env
+    test_db, _, _ = isolated_env
     db.init_db()
 
     created = db.save_document(
@@ -150,6 +155,7 @@ def test_lifecycle_transitions_pending_processing_done_and_sqlite_validation(
         text="Kestrel uses CryoGel-42 cooling fluid.",
     )
     assert created["status"] == "pending"
+    assert created["attempts"] == 0
     assert created["summary"] is None
     assert created["summary_is_partial"] is False
     assert created["processing_error"] is None
@@ -162,30 +168,33 @@ def test_lifecycle_transitions_pending_processing_done_and_sqlite_validation(
                     "UPDATE documents SET status = 'bogus' WHERE id = 'life-1'"
                 )
 
-    outcome, doc = db.claim_document_for_processing("life-1")
+    outcome, doc = db.claim_document_for_processing("life-1", max_attempts=3)
     assert outcome == "claimed"
     assert doc is not None and doc["status"] == "processing"
+    assert doc["attempts"] == 1
 
     # Second claim while already processing is rejected cleanly.
-    outcome2, _ = db.claim_document_for_processing("life-1")
+    outcome2, _ = db.claim_document_for_processing("life-1", max_attempts=3)
     assert outcome2 == "in_progress"
 
     assert db.complete_document_processing("life-1", "Summary text.", False) is True
     stored = db.get_document("life-1")
     assert stored is not None
     assert stored["status"] == "done"
+    assert stored["attempts"] == 1
     assert stored["summary"] == "Summary text."
     assert stored["summary_is_partial"] is False
     assert stored["processing_error"] is None
 
     # Claiming an already-done document returns already_done without overwriting.
-    outcome3, _ = db.claim_document_for_processing("life-1")
+    outcome3, _ = db.claim_document_for_processing("life-1", max_attempts=3)
     assert outcome3 == "already_done"
 
 
 def test_upload_json_pdf_done_persistence_and_no_redundant_reprocessing(
-    isolated_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    isolated_env: tuple[Path, Path, FakeRedisStream], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _, _, fake_redis = isolated_env
     llm_calls = 0
 
     def _fake_summary(
@@ -205,28 +214,33 @@ def test_upload_json_pdf_done_persistence_and_no_redundant_reprocessing(
             "/documents/upload",
             files={"file": ("kestrel.pdf", pdf_bytes, "application/pdf")},
         )
-        assert r_pdf.status_code == 201
+        assert r_pdf.status_code == 202
         pdf_body = r_pdf.json()
         pdf_id = pdf_body["doc_id"]
-        assert pdf_body["status"] == "done"
-        assert pdf_body["summary"] == "Kestrel-9 uses CryoGel-42 cooling fluid at up to 74 C."
-        assert pdf_body["summary_is_partial"] is False
-        assert pdf_body["processing_error"] is None
+        assert pdf_body["status"] == "pending"
+        assert pdf_body["attempts"] == 0
+        assert "character_count" not in pdf_body
+        assert llm_calls == 0
+
+        assert drain_queue(fake_redis) == [(pdf_id, "done")]
         assert llm_calls == 1
 
-        # GET /documents and GET /documents/{id} expose status and summary.
+        # GET /documents and GET /documents/{id} expose status, attempts, and summary.
         listed = client.get("/documents").json()
         assert len(listed) == 1
         assert listed[0]["doc_id"] == pdf_id
         assert listed[0]["status"] == "done"
-        assert listed[0]["summary"] == pdf_body["summary"]
+        assert listed[0]["attempts"] == 1
+        assert listed[0]["summary"] == "Kestrel-9 uses CryoGel-42 cooling fluid at up to 74 C."
         assert "text" not in listed[0]
+        assert "raw_bytes" not in listed[0]
 
         fetched = client.get(f"/documents/{pdf_id}").json()
         assert fetched["status"] == "done"
-        assert fetched["summary"] == pdf_body["summary"]
+        assert fetched["attempts"] == 1
+        assert fetched["summary"] == listed[0]["summary"]
 
-        # Calling POST /documents/{id}/process on a done doc skips LLM inference.
+        # Calling POST /documents/{id}/process on a done doc returns 200 and skips LLM inference.
         r_retry = client.post(f"/documents/{pdf_id}/process")
         assert r_retry.status_code == 200
         assert r_retry.json()["status"] == "done"
@@ -244,8 +258,10 @@ def test_upload_json_pdf_done_persistence_and_no_redundant_reprocessing(
 
 
 def test_ollama_failure_keeps_doc_searchable_and_retry_succeeds_without_duplicates(
-    isolated_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    isolated_env: tuple[Path, Path, FakeRedisStream], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _, _, fake_redis = isolated_env
+
     def _ollama_down(
         messages: list[dict[str, str]],
         temperature: float = 0.0,
@@ -266,10 +282,17 @@ def test_ollama_failure_keeps_doc_searchable_and_retry_succeeds_without_duplicat
                 )
             },
         )
-        assert r_up.status_code == 201
-        body = r_up.json()
-        doc_id = body["doc_id"]
+        assert r_up.status_code == 202
+        doc_id = r_up.json()["doc_id"]
+
+        # Exhaust 3 bounded retry attempts in the worker.
+        assert drain_queue(fake_redis, max_attempts=3) == [(doc_id, "retry")]
+        assert drain_queue(fake_redis, max_attempts=3) == [(doc_id, "retry")]
+        assert drain_queue(fake_redis, max_attempts=3) == [(doc_id, "failed")]
+
+        body = client.get(f"/documents/{doc_id}").json()
         assert body["status"] == "failed"
+        assert body["attempts"] == 3
         assert body["summary"] is None
         assert "Unable to connect to Ollama" in body["processing_error"]
         assert vector_store.get_indexed_ids() == {f"{doc_id}:0"}
@@ -279,18 +302,23 @@ def test_ollama_failure_keeps_doc_searchable_and_retry_succeeds_without_duplicat
         assert r_search.status_code == 200
         assert r_search.json()["results"][0]["doc_id"] == doc_id
 
-        # Empty/invalid LLM output on retry returns 502 and remains failed.
+        # Empty/invalid LLM output on explicit retry exhausts again cleanly.
         monkeypatch.setattr(
             llm,
             "generate_chat",
             lambda messages, temperature=0.0, timeout=None: _chat_result("   "),
         )
         r_bad = client.post(f"/documents/{doc_id}/process")
-        assert r_bad.status_code == 502
+        assert r_bad.status_code == 202
+        assert r_bad.json()["status"] == "pending"
+        assert r_bad.json()["attempts"] == 0
+        assert drain_queue(fake_redis, max_attempts=3) == [(doc_id, "retry")]
+        assert drain_queue(fake_redis, max_attempts=3) == [(doc_id, "retry")]
+        assert drain_queue(fake_redis, max_attempts=3) == [(doc_id, "failed")]
         assert client.get(f"/documents/{doc_id}").json()["status"] == "failed"
         assert client.get(f"/documents/{doc_id}").json()["summary"] is None
 
-        # Restore Ollama: retry finishes cleanly with status=done and zero duplicate vectors.
+        # Restore Ollama: explicit retry resets attempts, skips re-embedding, and finishes done.
         embed_calls = 0
 
         def _count_embed(texts: list[str], batch_size: int = 32) -> list[list[float]]:
@@ -307,10 +335,15 @@ def test_ollama_failure_keeps_doc_searchable_and_retry_succeeds_without_duplicat
             ),
         )
         r_ok = client.post(f"/documents/{doc_id}/process")
-        assert r_ok.status_code == 200
-        assert r_ok.json()["status"] == "done"
-        assert r_ok.json()["summary"] == "The note states Kestrel uses CryoGel-42 cooling fluid."
-        assert r_ok.json()["processing_error"] is None
+        assert r_ok.status_code == 202
+        assert r_ok.json()["attempts"] == 0
+        assert drain_queue(fake_redis, max_attempts=3) == [(doc_id, "done")]
+
+        final_doc = client.get(f"/documents/{doc_id}").json()
+        assert final_doc["status"] == "done"
+        assert final_doc["attempts"] == 1
+        assert final_doc["summary"] == "The note states Kestrel uses CryoGel-42 cooling fluid."
+        assert final_doc["processing_error"] is None
         assert vector_store.get_indexed_ids() == {f"{doc_id}:0"}
         assert embed_calls == 0
 
@@ -318,9 +351,11 @@ def test_ollama_failure_keeps_doc_searchable_and_retry_succeeds_without_duplicat
         assert client.post("/documents/no-such-id/process").status_code == 404
 
 
-def test_empty_document_has_no_fabricated_summary_and_returns_400_on_retry(
-    isolated_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+def test_empty_document_has_no_fabricated_summary_and_fails_permanently(
+    isolated_env: tuple[Path, Path, FakeRedisStream], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _, _, fake_redis = isolated_env
+
     def _no_llm(
         messages: list[dict[str, str]],
         temperature: float = 0.0,
@@ -332,20 +367,26 @@ def test_empty_document_has_no_fabricated_summary_and_returns_400_on_retry(
 
     with TestClient(app) as client:
         r_empty = client.post("/documents", json={"title": "Empty", "text": ""})
-        assert r_empty.status_code == 201
-        body = r_empty.json()
+        assert r_empty.status_code == 202
+        doc_id = r_empty.json()["doc_id"]
+        assert drain_queue(fake_redis) == [(doc_id, "failed")]
+
+        body = client.get(f"/documents/{doc_id}").json()
         assert body["status"] == "failed"
+        assert body["attempts"] == 1
         assert body["summary"] is None
         assert "no text" in body["processing_error"].lower()
 
-        r_retry = client.post(f"/documents/{body['doc_id']}/process")
-        assert r_retry.status_code == 400
+        r_retry = client.post(f"/documents/{doc_id}/process")
+        assert r_retry.status_code == 202
+        assert drain_queue(fake_redis) == [(doc_id, "failed")]
+        assert client.get(f"/documents/{doc_id}").json()["attempts"] == 1
 
 
-def test_interrupted_processing_recovers_to_failed_on_restart(
-    isolated_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+def test_interrupted_processing_reclaimed_by_worker_not_api_restart(
+    isolated_env: tuple[Path, Path, FakeRedisStream], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    test_db, _ = isolated_env
+    test_db, _, fake_redis = isolated_env
     monkeypatch.setattr(
         llm,
         "generate_chat",
@@ -358,46 +399,48 @@ def test_interrupted_processing_recovers_to_failed_on_restart(
             json={"title": "Interrupted", "text": "Kestrel cooling details."},
         ).json()["doc_id"]
 
-    # Simulate crash while status='processing'.
+    # Simulate an active worker in attempt 1 (status='processing', attempts=1).
     with closing(sqlite3.connect(test_db)) as conn:
         with conn:
             conn.execute(
-                "UPDATE documents SET status = 'processing', summary = NULL WHERE id = ?",
+                "UPDATE documents SET status = 'processing', attempts = 1, summary = NULL WHERE id = ?",
                 (doc_id,),
             )
 
+    # API restart must NOT mark a live worker's document failed.
     vector_store.reset_cache()
     with TestClient(app) as restarted:
-        fetched = restarted.get(f"/documents/{doc_id}").json()
-        assert fetched["status"] == "failed"
-        assert "interrupted" in fetched["processing_error"].lower()
+        still_running = restarted.get(f"/documents/{doc_id}").json()
+        assert still_running["status"] == "processing"
+        assert still_running["attempts"] == 1
 
-        retried = restarted.post(f"/documents/{doc_id}/process")
-        assert retried.status_code == 200
-        assert retried.json()["status"] == "done"
-        assert retried.json()["summary"] == "Recovered summary."
+    # Singleton worker startup reclaims interrupted processing back to pending (preserving attempts).
+    reclaimed = db.reclaim_interrupted_processing(max_attempts=3)
+    assert reclaimed == {"requeued": 1, "failed": 0}
+    after_reclaim = db.get_document(doc_id)
+    assert after_reclaim is not None
+    assert after_reclaim["status"] == "pending"
+    assert after_reclaim["attempts"] == 1
+    assert "interrupted" in str(after_reclaim["processing_error"]).lower()
+
+    assert drain_queue(fake_redis, max_attempts=3) == [(doc_id, "done")]
+    done_doc = db.get_document(doc_id)
+    assert done_doc is not None
+    assert done_doc["status"] == "done"
+    assert done_doc["attempts"] == 2
+    assert done_doc["summary"] == "Recovered summary."
 
 
 def test_concurrent_processing_rejected_and_delete_during_summary_never_resurrects(
-    isolated_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    isolated_env: tuple[Path, Path, FakeRedisStream], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    test_db, _ = isolated_env
+    test_db, _, fake_redis = isolated_env
 
-    # First upload fails summary so it stays in 'failed' and ready to retry.
-    def _offline(
-        messages: list[dict[str, str]],
-        temperature: float = 0.0,
-        timeout: float | None = None,
-    ) -> llm.ChatResult:
-        raise llm.LLMUnavailableError("Ollama offline")
-
-    monkeypatch.setattr(llm, "generate_chat", _offline)
     with TestClient(app) as client:
         doc_id = client.post(
             "/documents",
             json={"title": "Race", "text": "Kestrel uses CryoGel-42."},
         ).json()["doc_id"]
-        assert client.get(f"/documents/{doc_id}").json()["status"] == "failed"
 
         started = threading.Event()
         release = threading.Event()
@@ -414,9 +457,7 @@ def test_concurrent_processing_rejected_and_delete_during_summary_never_resurrec
         monkeypatch.setattr(llm, "generate_chat", _slow_summary)
 
         with ThreadPoolExecutor(max_workers=2) as executor:
-            f_proc = executor.submit(
-                lambda: client.post(f"/documents/{doc_id}/process")
-            )
+            f_proc = executor.submit(lambda: drain_queue(fake_redis))
             assert started.wait(timeout=5)
 
             # Concurrent retry while status='processing' must return HTTP 409.
@@ -429,8 +470,7 @@ def test_concurrent_processing_rejected_and_delete_during_summary_never_resurrec
 
             # Release late summary: must NOT recreate document or save orphaned summary.
             release.set()
-            r_proc = f_proc.result(timeout=5)
-            assert r_proc.status_code == 404
+            assert f_proc.result(timeout=5) == [(doc_id, "deleted")]
 
         assert db.get_document(doc_id) is None
         with closing(sqlite3.connect(test_db)) as conn:
@@ -440,9 +480,9 @@ def test_concurrent_processing_rejected_and_delete_during_summary_never_resurrec
 
 
 def test_pending_delete_document_cannot_be_processed(
-    isolated_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    isolated_env: tuple[Path, Path, FakeRedisStream], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    test_db, _ = isolated_env
+    test_db, _, fake_redis = isolated_env
     monkeypatch.setattr(
         llm,
         "generate_chat",
@@ -454,6 +494,7 @@ def test_pending_delete_document_cannot_be_processed(
             "/documents",
             json={"title": "Pending Del", "text": "Kestrel uses CryoGel-42."},
         ).json()["doc_id"]
+        assert drain_queue(fake_redis) == [(doc_id, "done")]
 
         with closing(sqlite3.connect(test_db)) as conn:
             with conn:
@@ -467,9 +508,9 @@ def test_pending_delete_document_cannot_be_processed(
 
 
 def test_deletion_removes_summary_and_processing_status(
-    isolated_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    isolated_env: tuple[Path, Path, FakeRedisStream], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    test_db, _ = isolated_env
+    test_db, _, fake_redis = isolated_env
     monkeypatch.setattr(
         llm,
         "generate_chat",
@@ -481,6 +522,7 @@ def test_deletion_removes_summary_and_processing_status(
             "/documents",
             json={"title": "Delete Me", "text": "Terrace B grows Blue Lantern orchids."},
         ).json()["doc_id"]
+        assert drain_queue(fake_redis) == [(doc_id, "done")]
         assert client.get(f"/documents/{doc_id}").json()["summary"] == "Concise summary."
         assert client.delete(f"/documents/{doc_id}").status_code == 204
         assert client.get(f"/documents/{doc_id}").status_code == 404
@@ -493,9 +535,9 @@ def test_deletion_removes_summary_and_processing_status(
 
 
 def test_get_summary_endpoint_all_states_and_never_calls_llm(
-    isolated_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    isolated_env: tuple[Path, Path, FakeRedisStream], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    test_db, _ = isolated_env
+    test_db, _, fake_redis = isolated_env
     llm_calls = 0
 
     def _counting_llm(
@@ -514,18 +556,19 @@ def test_get_summary_endpoint_all_states_and_never_calls_llm(
             "/documents",
             json={"title": "Summary States", "text": "Kestrel uses CryoGel-42."},
         ).json()["doc_id"]
+        assert llm_calls == 0
+        assert drain_queue(fake_redis) == [(doc_id, "done")]
         assert llm_calls == 1
 
-        # done state
         r_done = client.get(f"/documents/{doc_id}/summary")
         assert r_done.status_code == 200
         assert r_done.json()["status"] == "done"
+        assert r_done.json()["attempts"] == 1
         assert r_done.json()["summary"] == "Stored summary."
         assert r_done.json()["summary_is_partial"] is False
         assert r_done.json()["processing_error"] is None
         assert "text" not in r_done.json()
 
-        # pending, processing, and failed states
         for state, expected_err in (
             ("pending", None),
             ("processing", None),
@@ -545,10 +588,8 @@ def test_get_summary_endpoint_all_states_and_never_calls_llm(
             assert body["summary"] is None
             assert body["processing_error"] == expected_err
 
-        # Unknown and deleted documents return 404.
         assert client.get("/documents/unknown-doc/summary").status_code == 404
         assert client.delete(f"/documents/{doc_id}").status_code == 204
         assert client.get(f"/documents/{doc_id}/summary").status_code == 404
 
-        # GET /documents/{doc_id}/summary never invoked the LLM.
         assert llm_calls == 1

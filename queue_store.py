@@ -4,10 +4,17 @@ Uses a single-worker consumer group with a stable consumer identity so pending
 (unacknowledged) messages belonging to that worker are recovered cleanly after a
 restart without trimming or discarding unacknowledged jobs.
 
-SQLite-to-enqueue failure note:
-If SQLite commits a document with ``status = 'pending'`` and enqueueing to Redis
-fails, the future worker should sweep SQLite for active ``pending`` rows and
-re-enqueue them (safe and idempotent via the per-document dedup key).
+Atomicity and dedup semantics:
+- ``enqueue_document`` executes a single Lua script that checks the dedup key,
+  appends ``doc_id`` to the stream (without trimming), and records the exact
+  stream ``message_id`` in the dedup key with no TTL so live jobs never expire.
+- ``ack_job`` executes a single Lua script that calls ``XACK`` and removes the
+  dedup marker only when its stored value matches the acknowledged ``message_id``.
+- Duplicate delivery is handled safely at the worker/SQLite layer rather than
+  claiming exactly-once execution.
+- If SQLite commits ``status = 'pending'`` and enqueueing fails while Redis is
+  unavailable, the worker's periodic pending-document reconciliation re-enqueues
+  active ``pending`` records safely via the dedup marker.
 """
 
 import os
@@ -19,7 +26,25 @@ DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
 DEFAULT_STREAM_NAME = "document_jobs"
 DEFAULT_CONSUMER_GROUP = "document_workers"
 DEFAULT_CONSUMER_NAME = "worker-1"
-DEFAULT_DEDUP_TTL_SECONDS = 86400  # 24 hours; safety bound on dedup key only.
+
+_ENQUEUE_LUA = """
+local existing = redis.call('GET', KEYS[1])
+if existing then
+    return false
+end
+local msg_id = redis.call('XADD', KEYS[2], '*', 'doc_id', ARGV[1])
+redis.call('SET', KEYS[1], msg_id)
+return msg_id
+"""
+
+_ACK_LUA = """
+local acked = redis.call('XACK', KEYS[2], ARGV[1], ARGV[2])
+local existing = redis.call('GET', KEYS[1])
+if existing and existing == ARGV[2] then
+    redis.call('DEL', KEYS[1])
+end
+return acked
+"""
 
 
 class QueueError(Exception):
@@ -88,12 +113,13 @@ def enqueue_document(
     client: Any | None = None,
     stream: str | None = None,
     group: str | None = None,
-    dedup_ttl_seconds: int = DEFAULT_DEDUP_TTL_SECONDS,
 ) -> str | None:
-    """Enqueue a ``doc_id`` job once while not already queued/in-flight.
+    """Atomically enqueue ``doc_id`` once while not already queued/in-flight.
 
-    Returns the Redis stream message ID, or ``None`` if a duplicate job for
-    ``doc_id`` is already marked queued. Never trims unacknowledged entries.
+    Associates the per-document dedup key directly with the created Redis stream
+    message ID without a TTL so live jobs cannot strand or unexpectedly duplicate.
+    Returns the stream message ID, or ``None`` if a job for ``doc_id`` is already
+    recorded as queued/in-flight. Never trims unacknowledged entries.
     """
     if not isinstance(doc_id, str) or not doc_id.strip():
         raise ValueError("doc_id must not be empty or whitespace.")
@@ -105,23 +131,13 @@ def enqueue_document(
 
     dedup = _dedup_key(s, doc_id)
     try:
-        acquired = r.set(dedup, "1", nx=True, ex=dedup_ttl_seconds)
+        msg_id = r.eval(_ENQUEUE_LUA, 2, dedup, s, doc_id)
     except redis.RedisError as exc:
         raise QueueError("Unable to enqueue document job in Redis.") from exc
 
-    if not acquired:
+    if not msg_id:
         return None
-
-    try:
-        # No maxlen/trimming so unacknowledged jobs are never discarded.
-        return str(r.xadd(s, {"doc_id": doc_id}))
-    except redis.RedisError as exc:
-        # Release dedup marker so the caller can safely retry enqueueing.
-        try:
-            r.delete(dedup)
-        except Exception:
-            pass
-        raise QueueError("Failed to add document job to Redis stream.") from exc
+    return str(msg_id)
 
 
 def _parse_stream_entries(response: Any) -> list[tuple[str, str]]:
@@ -195,7 +211,7 @@ def ack_job(
     stream: str | None = None,
     group: str | None = None,
 ) -> int:
-    """Acknowledge a completed/permanently failed job and clear its dedup marker."""
+    """Acknowledge a terminal job and clear its dedup marker only if IDs match."""
     if not isinstance(message_id, str) or not message_id.strip():
         raise ValueError("message_id must not be empty or whitespace.")
 
@@ -203,9 +219,9 @@ def ack_job(
     s = _stream_name(stream)
     g = _group_name(group)
     try:
-        acked = int(r.xack(s, g, message_id))
         if doc_id:
-            r.delete(_dedup_key(s, doc_id))
-        return acked
+            dedup = _dedup_key(s, doc_id)
+            return int(r.eval(_ACK_LUA, 2, dedup, s, g, message_id))
+        return int(r.xack(s, g, message_id))
     except redis.RedisError as exc:
         raise QueueError("Failed to acknowledge job in Redis queue.") from exc

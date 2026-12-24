@@ -1,9 +1,7 @@
-"""Focused tests for Redis Streams queue, Chroma HTTP config, SQLite WAL, and OS lock."""
+"""Focused tests for atomic Redis Streams queue, Chroma HTTP config, SQLite WAL, and OS lock."""
 
-from contextlib import closing
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 
@@ -12,82 +10,18 @@ import redis
 
 import db
 import queue_store
+from tests.fake_queue import FakeRedisStream
 import vector_store
 
 
-class _FakeRedisStream:
-    """In-memory minimal fake Redis supporting Streams, consumer groups, and dedup keys."""
-
-    def __init__(self) -> None:
-        self.kv: dict[str, str] = {}
-        self.streams: dict[str, list[tuple[str, dict[str, str]]]] = {}
-        self.groups: set[tuple[str, str]] = set()
-        self.last_delivered: dict[tuple[str, str], int] = {}
-        self.pending: dict[tuple[str, str], list[tuple[str, dict[str, str], str]]] = {}
-        self._seq = 0
-
-    def ping(self) -> bool:
-        return True
-
-    def xgroup_create(self, stream: str, group: str, id: str = "0", mkstream: bool = False) -> None:
-        if (stream, group) in self.groups:
-            raise redis.ResponseError("BUSYGROUP Consumer Group name already exists")
-        if mkstream:
-            self.streams.setdefault(stream, [])
-        self.groups.add((stream, group))
-        self.last_delivered[(stream, group)] = 0
-        self.pending[(stream, group)] = []
-
-    def set(self, key: str, value: str, nx: bool = False, ex: int | None = None) -> bool:
-        if nx and key in self.kv:
-            return False
-        self.kv[key] = value
-        return True
-
-    def delete(self, key: str) -> int:
-        return 1 if self.kv.pop(key, None) is not None else 0
-
-    def xadd(self, stream: str, fields: dict[str, str]) -> str:
-        self._seq += 1
-        msg_id = f"{self._seq}-0"
-        self.streams.setdefault(stream, []).append((msg_id, dict(fields)))
-        return msg_id
-
-    def xreadgroup(
-        self,
-        group: str,
-        consumer: str,
-        streams: dict[str, str],
-        count: int = 1,
-        block: int | None = None,
-    ) -> list[tuple[str, list[tuple[str, dict[str, str]]]]]:
-        stream, cursor = next(iter(streams.items()))
-        key = (stream, group)
-        if cursor == "0":
-            items = [
-                (mid, fields)
-                for mid, fields, owner in self.pending[key]
-                if owner == consumer
-            ][:count]
-            return [(stream, items)] if items else []
-        idx = self.last_delivered[key]
-        entries = self.streams.get(stream, [])[idx : idx + count]
-        self.last_delivered[key] = idx + len(entries)
-        for mid, fields in entries:
-            self.pending[key].append((mid, fields, consumer))
-        return [(stream, entries)] if entries else []
-
-    def xack(self, stream: str, group: str, message_id: str) -> int:
-        key = (stream, group)
-        before = len(self.pending[key])
-        self.pending[key] = [item for item in self.pending[key] if item[0] != message_id]
-        return before - len(self.pending[key])
-
-
-def test_queue_enqueue_dedup_read_pending_recovery_and_ack() -> None:
-    fake = _FakeRedisStream()
+def test_queue_atomic_enqueue_dedup_no_ttl_recovery_and_matching_ack() -> None:
+    fake = FakeRedisStream()
     msg_id = queue_store.enqueue_document("doc-1", client=fake, stream="s", group="g")
     assert msg_id is not None
+
+    # Dedup marker stores exact stream message ID with no expiry TTL.
+    assert fake.kv["s:queued:doc-1"] == msg_id
+    assert fake.ttls["s:queued:doc-1"] is None
 
     # Duplicate enqueue while queued/in-flight returns None (no duplicate entry).
     assert queue_store.enqueue_document("doc-1", client=fake, stream="s", group="g") is None
@@ -102,18 +36,26 @@ def test_queue_enqueue_dedup_read_pending_recovery_and_ack() -> None:
     recovered = queue_store.recover_pending_jobs(client=fake, stream="s", group="g", consumer="w1")
     assert recovered == [(msg_id, "doc-1")]
 
-    # Still blocked from duplicate enqueue until ack clears dedup marker.
+    # Still blocked from duplicate enqueue until matching ack clears dedup marker.
     assert queue_store.enqueue_document("doc-1", client=fake, stream="s", group="g") is None
 
-    # Acknowledge clears pending entry and dedup marker, allowing future retry enqueue.
+    # Acknowledging a mismatched stale message ID must NOT clear the active dedup marker.
+    assert queue_store.ack_job("999-0", doc_id="doc-1", client=fake, stream="s", group="g") == 0
+    assert fake.kv["s:queued:doc-1"] == msg_id
+
+    # Acknowledge with matching message ID clears pending entry and dedup marker.
     assert queue_store.ack_job(msg_id, doc_id="doc-1", client=fake, stream="s", group="g") == 1
+    assert "s:queued:doc-1" not in fake.kv
     assert queue_store.recover_pending_jobs(client=fake, stream="s", group="g", consumer="w1") == []
+
+    # Subsequent retry can now enqueue a fresh entry with a new message ID.
     retry_id = queue_store.enqueue_document("doc-1", client=fake, stream="s", group="g")
     assert retry_id is not None and retry_id != msg_id
+    assert fake.kv["s:queued:doc-1"] == retry_id
 
 
-def test_queue_error_handling_and_dedup_rollback_on_xadd_failure() -> None:
-    fake = _FakeRedisStream()
+def test_queue_error_handling_leaves_no_orphan_dedup_key() -> None:
+    fake = FakeRedisStream()
 
     def _boom_ping() -> bool:
         raise redis.ConnectionError("refused")
@@ -122,15 +64,14 @@ def test_queue_error_handling_and_dedup_rollback_on_xadd_failure() -> None:
     with pytest.raises(queue_store.QueueError, match="Redis"):
         queue_store.ping(client=fake)
 
-    fake2 = _FakeRedisStream()
+    fake2 = FakeRedisStream()
 
-    def _boom_xadd(stream: str, fields: dict[str, str]) -> str:
-        raise redis.ConnectionError("stream write failed")
+    def _boom_eval(script: str, numkeys: int, *args: str) -> object:
+        raise redis.ConnectionError("atomic script failed")
 
-    fake2.xadd = _boom_xadd  # type: ignore[method-assign]
+    fake2.eval = _boom_eval  # type: ignore[method-assign]
     with pytest.raises(queue_store.QueueError):
         queue_store.enqueue_document("doc-x", client=fake2, stream="s", group="g")
-    # Dedup key must be rolled back on XADD failure so retries can enqueue.
     assert "s:queued:doc-x" not in fake2.kv
 
 
@@ -139,12 +80,10 @@ def test_chroma_http_config_validation_and_embedded_isolation(
 ) -> None:
     vector_store.reset_cache()
     try:
-        # External host blocked.
         monkeypatch.setenv(vector_store.CHROMA_SERVER_URL_ENV_VAR, "http://evil.example.com:8001")
         with pytest.raises(vector_store.VectorStoreError, match="blocked"):
             vector_store.get_client()
 
-        # Valid local HTTP URL constructs HttpClient (mocked so no server needed).
         called: dict[str, object] = {}
 
         def _fake_http(host: str, port: int, ssl: bool) -> object:
@@ -153,10 +92,10 @@ def test_chroma_http_config_validation_and_embedded_isolation(
 
         monkeypatch.setenv(vector_store.CHROMA_SERVER_URL_ENV_VAR, "http://127.0.0.1:8001")
         monkeypatch.setattr(vector_store.chromadb, "HttpClient", _fake_http)
+        assert vector_store.is_http_mode() is True
         vector_store.get_client()
         assert called == {"host": "127.0.0.1", "port": 8001, "ssl": False}
 
-        # Explicit persist_directory still selects isolated embedded mode.
         mode, target, _ = vector_store._client_key(tmp_path / "emb")
         assert mode == "embedded"
         assert target == str((tmp_path / "emb").resolve())
@@ -194,7 +133,6 @@ def test_interprocess_storage_lock_mutual_exclusion(
     env[db.DB_PATH_ENV_VAR] = str(test_db)
     env["PYTHONPATH"] = str(repo_root)
 
-    # Child signals ready.txt AFTER importing db so we prove it blocks specifically on the lock.
     child_code = (
         "import db\n"
         "from pathlib import Path\n"
@@ -214,7 +152,6 @@ def test_interprocess_storage_lock_mutual_exclusion(
             assert time.monotonic() < deadline, "Child timed out importing db"
             time.sleep(0.1)
 
-        # Child has finished importing db and is now actively trying to acquire db.storage_lock.
         time.sleep(0.5)
         assert not marker.exists(), "Child entered lock while parent held it!"
 

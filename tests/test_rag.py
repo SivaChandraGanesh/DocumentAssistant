@@ -15,8 +15,10 @@ import db
 import embeddings
 import llm
 from main import app
+import queue_store
 import rag
 import search
+from tests.fake_queue import FakeRedisStream, drain_queue
 import vector_store
 
 
@@ -48,9 +50,11 @@ def isolated_env(
 ) -> tuple[Path, Path]:
     test_db = tmp_path / "rag_test.db"
     test_chroma = tmp_path / "rag_chroma"
+    fake_redis = FakeRedisStream()
     monkeypatch.setenv(db.DB_PATH_ENV_VAR, str(test_db))
     monkeypatch.setenv(vector_store.CHROMA_DIR_ENV_VAR, str(test_chroma))
     monkeypatch.setattr(embeddings, "embed_texts", _mock_embed_texts)
+    monkeypatch.setattr(queue_store, "_get_client", lambda client=None: client or fake_redis)
     monkeypatch.setattr(
         llm,
         "generate_chat",
@@ -61,6 +65,10 @@ def isolated_env(
         yield test_db, test_chroma
     finally:
         vector_store.reset_cache()
+
+
+def _drain() -> list[tuple[str, str]]:
+    return drain_queue(queue_store._get_client())
 
 
 def test_build_messages_separates_system_and_user_roles() -> None:
@@ -171,8 +179,9 @@ def test_rag_answer_retrieves_top_5_and_maps_traceable_sources(
             "/documents",
             json={"title": "ml_guide.txt", "text": long_passage},
         )
-        assert r_doc.status_code == 201
+        assert r_doc.status_code == 202
         ml_id = r_doc.json()["doc_id"]
+        assert _drain() == [(ml_id, "done")]
 
         r_ask = client.post("/ask", json={"question": "What is supervised learning?"})
         assert r_ask.status_code == 200
@@ -200,6 +209,7 @@ def test_citation_validation_retries_once_and_rejects_invalid_citations(
             "/documents",
             json={"title": "ml.txt", "text": "Supervised learning uses labeled training data."},
         )
+        _drain()
 
         # Case 1: first draft cites nonexistent [9], retry corrects to [1].
         responses = iter([
@@ -238,6 +248,7 @@ def test_ask_abstention_filtering_validation_and_service_errors(
             json={"title": "saturn.txt", "text": "Saturn is a planet famous for its bright rings."},
         )
         sat_id = r_sat.json()["doc_id"]
+        _drain()
 
         # Blank question rejected with HTTP 422.
         assert client.post("/ask", json={"question": ""}).status_code == 422
@@ -281,7 +292,7 @@ def test_ask_abstention_filtering_validation_and_service_errors(
         monkeypatch.setattr(vector_store, "get_indexed_count", _chroma_down)
         assert client.post("/ask", json={"question": "What is supervised learning?"}).status_code == 503
 
-        assert r_ml.status_code == 201
+        assert r_ml.status_code == 202
 
 
 def test_citation_edge_cases_duplicates_zero_and_abstention_with_invalid_ref() -> None:
@@ -331,6 +342,7 @@ def test_unsupported_question_scenarios_and_cross_document_filter(
                 "text": "Saturn is a planet famous for its bright rings.",
             },
         ).json()["doc_id"]
+        _drain()
 
         # Nonexistent doc_id filter returns not-found without calling LLM.
         def _no_llm(messages: object, temperature: float = 0.0, timeout: float | None = None) -> llm.ChatResult:

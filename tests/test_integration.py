@@ -22,7 +22,9 @@ import db
 import embeddings
 import llm
 from main import app
+import queue_store
 import search
+from tests.fake_queue import FakeRedisStream, drain_queue
 import vector_store
 
 
@@ -84,12 +86,14 @@ def _mock_embed_texts(texts: list[str], batch_size: int = 32) -> list[list[float
 def isolated_db(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Path, Path]:
-    """Isolate SQLite and ChromaDB paths with deterministic mock embeddings."""
+    """Isolate SQLite, ChromaDB, and queue paths with deterministic mock embeddings."""
     test_db = tmp_path / "isolated_test.db"
     test_chroma = tmp_path / "isolated_chroma"
+    fake_redis = FakeRedisStream()
     monkeypatch.setenv(db.DB_PATH_ENV_VAR, str(test_db))
     monkeypatch.setenv(vector_store.CHROMA_DIR_ENV_VAR, str(test_chroma))
     monkeypatch.setattr(embeddings, "embed_texts", _mock_embed_texts)
+    monkeypatch.setattr(queue_store, "_get_client", lambda client=None: client or fake_redis)
     monkeypatch.setattr(
         llm,
         "generate_chat",
@@ -104,11 +108,15 @@ def isolated_db(
         vector_store.reset_cache()
 
 
+def _drain() -> list[tuple[str, str]]:
+    return drain_queue(queue_store._get_client())
+
+
 def test_init_db_creates_tables_and_chroma_collection(
     isolated_db: tuple[Path, Path],
 ) -> None:
     test_db, test_chroma = isolated_db
-    db.init_db()
+    db.init_db(sync_vectors=True)
 
     with closing(sqlite3.connect(test_db)) as conn:
         tables = {
@@ -126,7 +134,7 @@ def test_init_db_creates_tables_and_chroma_collection(
             for row in conn.execute("PRAGMA table_info(chunks)").fetchall()
         }
         assert {"documents", "chunks"}.issubset(tables)
-        assert "pending_delete" in doc_cols
+        assert {"pending_delete", "attempts", "raw_bytes"}.issubset(doc_cols)
         assert chunk_cols == {
             "doc_id",
             "chunk_index",
@@ -146,7 +154,7 @@ def test_init_db_is_idempotent_and_preserves_existing_documents(
     isolated_db: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     test_db, _ = isolated_db
-    db.init_db()
+    db.init_db(sync_vectors=True)
 
     with TestClient(app) as client:
         r_create = client.post(
@@ -156,8 +164,10 @@ def test_init_db_is_idempotent_and_preserves_existing_documents(
                 "text": "Saturn has bright icy rings.",
             },
         )
-        assert r_create.status_code == 201
+        assert r_create.status_code == 202
+        assert r_create.json()["status"] == "pending"
         doc_id = r_create.json()["doc_id"]
+        assert _drain() == [(doc_id, "done")]
 
     original_doc = db.get_document(doc_id)
     assert original_doc is not None
@@ -168,7 +178,7 @@ def test_init_db_is_idempotent_and_preserves_existing_documents(
         raise AssertionError("init_db must not regenerate embeddings on existing documents")
 
     monkeypatch.setattr(embeddings, "embed_texts", _no_embed)
-    db.init_db()
+    db.init_db(sync_vectors=True)
 
     assert db.get_document(doc_id) == original_doc
     assert vector_store.get_indexed_count() == 1
@@ -194,8 +204,9 @@ def test_chroma_directory_loss_rebuilds_by_reembedding_sqlite_text(
             "/documents",
             json={"title": "ML Guide", "text": doc_text},
         )
-        assert r1.status_code == 201
+        assert r1.status_code == 202
         doc_id = r1.json()["doc_id"]
+        assert _drain() == [(doc_id, "done")]
         assert vector_store.get_indexed_ids() == {f"{doc_id}:0"}
 
     # Delete the ChromaDB folder completely while SQLite canonical text remains intact.
@@ -233,30 +244,33 @@ def test_failed_chroma_indexing_preserves_sqlite_and_recovers_on_retry(
 
         monkeypatch.setattr(vector_store, "upsert_chunks", _failing_upsert)
 
-        r_fail = client.post(
+        r_create = client.post(
             "/documents",
             json={
                 "title": "Resilient ML Doc",
                 "text": "Machine learning survives vector outage.",
             },
         )
-        assert r_fail.status_code == 503
+        assert r_create.status_code == 202
+        saved_id = r_create.json()["doc_id"]
 
-        # Document and chunks+embeddings remain durably stored in SQLite with chroma_indexed=0.
-        docs = client.get("/documents").json()
-        assert len(docs) == 1
-        saved_id = docs[0]["doc_id"]
+        # Worker attempt 1 fails transiently -> stays pending, unacked, attempts=1.
+        assert _drain() == [(saved_id, "retry")]
+        doc = client.get(f"/documents/{saved_id}").json()
+        assert doc["status"] == "pending"
+        assert doc["attempts"] == 1
         assert db.count_pending_vector_index() == 1
         assert vector_store.get_indexed_count() == 0
 
-        # Search must NOT silently return empty/incomplete results while ChromaDB is failing.
-        r_search_fail = client.post(
-            "/search", json={"question": "machine learning", "k": 3}
+        # Ordinary search must NOT process/embed unindexed pending uploads.
+        assert (
+            client.post("/search", json={"question": "machine learning", "k": 3}).json()
+            == {"results": []}
         )
-        assert r_search_fail.status_code == 503
 
-        # Restore ChromaDB availability: search flushes pending index entries and succeeds.
+        # Restore ChromaDB availability: worker retry indexes & completes cleanly.
         monkeypatch.setattr(vector_store, "upsert_chunks", original_upsert)
+        assert _drain() == [(saved_id, "done")]
         r_search_ok = client.post(
             "/search", json={"question": "machine learning", "k": 3}
         )
@@ -317,29 +331,38 @@ def test_json_txt_md_pdf_and_filtered_search_via_chromadb(
 
     with TestClient(app) as client:
         r_json = client.post("/documents", json={"title": "JSON 2500", "text": json_text})
-        assert r_json.status_code == 201
+        assert r_json.status_code == 202
         json_id = r_json.json()["doc_id"]
 
         r_txt = client.post(
             "/documents/upload",
             files={"file": ("ml_notes.txt", txt_text.encode("utf-8"), "text/plain")},
         )
-        assert r_txt.status_code == 201
+        assert r_txt.status_code == 202
+        assert "character_count" not in r_txt.json()
         txt_id = r_txt.json()["doc_id"]
 
         r_md = client.post(
             "/documents/upload",
             files={"file": ("space.md", md_text.encode("utf-8"), "text/markdown")},
         )
-        assert r_md.status_code == 201
+        assert r_md.status_code == 202
         md_id = r_md.json()["doc_id"]
 
         r_pdf = client.post(
             "/documents/upload",
             files={"file": ("multi.pdf", pdf_bytes, "application/pdf")},
         )
-        assert r_pdf.status_code == 201
+        assert r_pdf.status_code == 202
         pdf_id = r_pdf.json()["doc_id"]
+
+        outcomes = dict(_drain())
+        assert outcomes == {
+            json_id: "done",
+            txt_id: "done",
+            md_id: "done",
+            pdf_id: "done",
+        }
 
         c_json = client.get(f"/documents/{json_id}/chunks")
         assert c_json.status_code == 200
@@ -375,6 +398,7 @@ def test_json_txt_md_pdf_and_filtered_search_via_chromadb(
         # Filtered search for document with no chunks returns empty list
         r_empty = client.post("/documents", json={"title": "Empty", "text": ""})
         empty_id = r_empty.json()["doc_id"]
+        assert _drain() == [(empty_id, "failed")]
         s_empty = client.post(
             "/search",
             json={"question": "anything", "k": 3, "doc_id": empty_id},
@@ -396,7 +420,7 @@ def test_json_txt_md_pdf_and_filtered_search_via_chromadb(
         assert vector_store.get_indexed_ids() == expected_ids
 
 
-def test_failed_embedding_generation_does_not_partially_save_document(
+def test_failed_embedding_generation_retries_then_fails_without_indexing(
     isolated_db: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with TestClient(app) as client:
@@ -405,20 +429,27 @@ def test_failed_embedding_generation_does_not_partially_save_document(
 
         monkeypatch.setattr(embeddings, "embed_texts", _boom)
 
-        assert (
-            client.post(
-                "/documents", json={"title": "Should Not Persist", "text": "Hello world"}
-            ).status_code
-            == 503
+        r_json = client.post(
+            "/documents", json={"title": "Should Fail Worker", "text": "Hello world"}
         )
-        assert (
-            client.post(
-                "/documents/upload",
-                files={"file": ("fail.txt", b"Hello upload", "text/plain")},
-            ).status_code
-            == 503
+        assert r_json.status_code == 202
+        json_id = r_json.json()["doc_id"]
+
+        r_up = client.post(
+            "/documents/upload",
+            files={"file": ("fail.txt", b"Hello upload", "text/plain")},
         )
-        assert client.get("/documents").json() == []
+        assert r_up.status_code == 202
+        up_id = r_up.json()["doc_id"]
+
+        # Exhaust 3 attempts per doc in worker -> terminal failed, zero Chroma vectors.
+        for _ in range(3):
+            _drain()
+        assert client.get(f"/documents/{json_id}").json()["status"] == "failed"
+        assert client.get(f"/documents/{json_id}").json()["attempts"] == 3
+        assert client.get(f"/documents/{up_id}").json()["status"] == "failed"
+        assert client.get(f"/documents/{up_id}").json()["attempts"] == 3
+        assert vector_store.get_indexed_count() == 0
 
 
 def test_empty_json_document_search_validation_and_rejected_uploads(
@@ -431,8 +462,9 @@ def test_empty_json_document_search_validation_and_rejected_uploads(
         assert client.get("/health").json() == {"status": "ok"}
 
         r_empty = client.post("/documents", json={"title": "Empty", "text": ""})
-        assert r_empty.status_code == 201
+        assert r_empty.status_code == 202
         empty_id = r_empty.json()["doc_id"]
+        assert _drain() == [(empty_id, "failed")]
         assert client.get(f"/documents/{empty_id}/chunks").json() == []
         assert client.get("/documents/nonexistent-doc-id/chunks").status_code == 404
 
@@ -448,6 +480,7 @@ def test_empty_json_document_search_validation_and_rejected_uploads(
             == 422
         )
 
+        # Fast API-level rejections remain synchronous.
         assert (
             client.post(
                 "/documents/upload",
@@ -465,34 +498,6 @@ def test_empty_json_document_search_validation_and_rejected_uploads(
         assert (
             client.post(
                 "/documents/upload",
-                files={"file": ("bad_utf8.txt", b"\xff\xfe", "text/plain")},
-            ).status_code
-            == 400
-        )
-        assert (
-            client.post(
-                "/documents/upload",
-                files={"file": ("blank.pdf", blank_pdf, "application/pdf")},
-            ).status_code
-            == 400
-        )
-        assert (
-            client.post(
-                "/documents/upload",
-                files={"file": ("enc.pdf", encrypted_pdf, "application/pdf")},
-            ).status_code
-            == 400
-        )
-        assert (
-            client.post(
-                "/documents/upload",
-                files={"file": ("bad.pdf", b"%PDF-1.4 corrupt", "application/pdf")},
-            ).status_code
-            == 400
-        )
-        assert (
-            client.post(
-                "/documents/upload",
                 files={"file": ("over.txt", b"X" * (5 * 1024 * 1024 + 1), "text/plain")},
             ).status_code
             == 413
@@ -502,8 +507,32 @@ def test_empty_json_document_search_validation_and_rejected_uploads(
                 "/documents/upload",
                 files={"file": ("exact.txt", b"X" * (5 * 1024 * 1024), "text/plain")},
             ).status_code
-            == 201
+            == 202
         )
+
+        # Async extraction failures are accepted as pending and fail permanently in worker.
+        bad_uploads = [
+            ("bad_utf8.txt", b"\xff\xfe", "text/plain", "utf-8"),
+            ("blank.pdf", blank_pdf, "application/pdf", "no text"),
+            ("enc.pdf", encrypted_pdf, "application/pdf", "encrypted"),
+            ("bad.pdf", b"%PDF-1.4 corrupt", "application/pdf", "unable to read pdf"),
+        ]
+        bad_ids: list[tuple[str, str]] = []
+        for fname, payload, mime, expected_err in bad_uploads:
+            resp = client.post(
+                "/documents/upload",
+                files={"file": (fname, payload, mime)},
+            )
+            assert resp.status_code == 202
+            assert resp.json()["status"] == "pending"
+            bad_ids.append((resp.json()["doc_id"], expected_err))
+
+        _drain()
+        for bad_id, expected_err in bad_ids:
+            fetched = client.get(f"/documents/{bad_id}").json()
+            assert fetched["status"] == "failed"
+            assert fetched["attempts"] == 1
+            assert expected_err in fetched["processing_error"].lower()
 
 
 def test_search_unexpected_error_is_logged_without_leaking_details(
