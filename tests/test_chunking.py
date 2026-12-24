@@ -43,25 +43,55 @@ def test_text_equal_to_size_produces_single_chunk() -> None:
     assert chunks[0]["text"] == text
 
 
-def test_2500_character_document_explicit_positions_and_overlaps() -> None:
-    text = _build_deterministic_text(2500)
+@pytest.mark.parametrize(
+    ("length", "expected_starts", "expected_ends"),
+    [
+        (1000, [0], [1000]),
+        (1001, [0, 800], [1000, 1001]),
+        (1700, [0, 800], [1000, 1700]),
+        (1800, [0, 800], [1000, 1800]),
+        (1801, [0, 800, 1600], [1000, 1800, 1801]),
+        (2500, [0, 800, 1600], [1000, 1800, 2500]),
+    ],
+)
+def test_default_boundary_lengths_avoid_redundant_trailing_chunk(
+    length: int,
+    expected_starts: list[int],
+    expected_ends: list[int],
+) -> None:
+    text = _build_deterministic_text(length)
     chunks = chunk_text(text, size=1000, overlap=200)
 
-    assert [chunk["chunk_index"] for chunk in chunks] == [0, 1, 2, 3]
-    assert [chunk["start_char"] for chunk in chunks] == [0, 800, 1600, 2400]
-    assert [chunk["end_char"] for chunk in chunks] == [1000, 1800, 2500, 2500]
-    assert [len(chunk["text"]) for chunk in chunks] == [1000, 1000, 900, 100]
+    assert [chunk["chunk_index"] for chunk in chunks] == list(range(len(expected_starts)))
+    assert [chunk["start_char"] for chunk in chunks] == expected_starts
+    assert [chunk["end_char"] for chunk in chunks] == expected_ends
+    assert chunks[-1]["end_char"] == length
 
     for chunk in chunks:
         assert chunk["text"] == text[chunk["start_char"] : chunk["end_char"]]
 
-    # Consecutive full-size chunks share exactly 200 overlapping characters.
+    for prev_chunk, next_chunk in zip(chunks, chunks[1:]):
+        assert next_chunk["end_char"] > prev_chunk["end_char"]
+        expected_overlap = prev_chunk["end_char"] - next_chunk["start_char"]
+        assert expected_overlap == 200
+        assert prev_chunk["text"][-200:] == next_chunk["text"][:200]
+
+
+def test_2500_character_document_explicit_positions_and_overlaps() -> None:
+    text = _build_deterministic_text(2500)
+    chunks = chunk_text(text, size=1000, overlap=200)
+
+    assert [chunk["chunk_index"] for chunk in chunks] == [0, 1, 2]
+    assert [chunk["start_char"] for chunk in chunks] == [0, 800, 1600]
+    assert [chunk["end_char"] for chunk in chunks] == [1000, 1800, 2500]
+    assert [len(chunk["text"]) for chunk in chunks] == [1000, 1000, 900]
+
+    for chunk in chunks:
+        assert chunk["text"] == text[chunk["start_char"] : chunk["end_char"]]
+
+    # Consecutive chunks share exactly 200 overlapping characters.
     assert chunks[0]["text"][-200:] == chunks[1]["text"][:200]
     assert chunks[1]["text"][-200:] == chunks[2]["text"][:200]
-
-    # Final 100-character chunk overlaps completely with the end of chunk 2.
-    assert len(chunks[3]["text"]) == 100
-    assert chunks[3]["text"] == chunks[2]["text"][-100:]
 
 
 def test_zero_overlap_produces_contiguous_non_overlapping_chunks() -> None:
@@ -79,9 +109,9 @@ def test_unicode_text_preservation_and_character_offsets() -> None:
     text = (unit * 12)[:250]
     chunks = chunk_text(text, size=100, overlap=20)
 
-    assert len(chunks) == 4
-    assert [chunk["start_char"] for chunk in chunks] == [0, 80, 160, 240]
-    assert [chunk["end_char"] for chunk in chunks] == [100, 180, 250, 250]
+    assert len(chunks) == 3
+    assert [chunk["start_char"] for chunk in chunks] == [0, 80, 160]
+    assert [chunk["end_char"] for chunk in chunks] == [100, 180, 250]
 
     for idx, chunk in enumerate(chunks):
         assert chunk["chunk_index"] == idx
@@ -90,7 +120,6 @@ def test_unicode_text_preservation_and_character_offsets() -> None:
 
     assert chunks[0]["text"][-20:] == chunks[1]["text"][:20]
     assert chunks[1]["text"][-20:] == chunks[2]["text"][:20]
-    assert chunks[3]["text"] == chunks[2]["text"][-10:]
 
 
 @pytest.mark.parametrize(

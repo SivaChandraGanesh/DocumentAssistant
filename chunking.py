@@ -49,7 +49,9 @@ def chunk_text(
 
     step = size - overlap
     chunks: list[dict[str, str | int]] = []
-    for chunk_index, start_char in enumerate(range(0, text_length, step)):
+    start_char = 0
+    chunk_index = 0
+    while start_char < text_length:
         end_char = min(start_char + size, text_length)
         chunks.append(
             {
@@ -59,5 +61,10 @@ def chunk_text(
                 "end_char": end_char,
             }
         )
+        # Stop as soon as the document end is covered to avoid a redundant trailing chunk.
+        if end_char == text_length:
+            break
+        start_char += step
+        chunk_index += 1
 
     return chunks

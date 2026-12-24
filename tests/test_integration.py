@@ -8,6 +8,7 @@ migration, backfill, recovery, and HTTP endpoints quickly.
 from contextlib import closing
 import io
 import json
+import logging
 from pathlib import Path
 import shutil
 import sqlite3
@@ -21,6 +22,7 @@ import pytest
 import db
 import embeddings
 from main import app
+import search
 import vector_store
 
 
@@ -119,99 +121,45 @@ def test_init_db_creates_tables_and_chroma_collection(
     assert vector_store.get_indexed_count() == 0
 
 
-def test_legacy_migration_backfills_embeddings_and_chroma_without_duplicates(
+def test_init_db_is_idempotent_and_preserves_existing_documents(
     isolated_db: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     test_db, _ = isolated_db
-    legacy_id = "legacy-doc-001"
-    legacy_text = _build_deterministic_text(2500)
-    legacy_ts = "2026-12-08T10:00:00+00:00"
-    legacy_chunkless_id = "legacy-doc-unchunked"
-
-    # Simulate a Checkpoint 4 database whose chunks table lacks embedding and chroma columns.
-    with closing(sqlite3.connect(test_db)) as conn:
-        with conn:
-            conn.execute(
-                """
-                CREATE TABLE documents (
-                    id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL,
-                    filename TEXT,
-                    text TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE chunks (
-                    doc_id TEXT NOT NULL,
-                    chunk_index INTEGER NOT NULL,
-                    text TEXT NOT NULL,
-                    start_char INTEGER NOT NULL,
-                    end_char INTEGER NOT NULL,
-                    PRIMARY KEY (doc_id, chunk_index),
-                    FOREIGN KEY (doc_id) REFERENCES documents (id)
-                )
-                """
-            )
-            conn.execute(
-                """
-                INSERT INTO documents (id, title, filename, text, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (legacy_id, "Legacy Doc", "legacy.txt", legacy_text, legacy_ts),
-            )
-            conn.execute(
-                """
-                INSERT INTO chunks (doc_id, chunk_index, text, start_char, end_char)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (legacy_id, 0, legacy_text[:1000], 0, 1000),
-            )
-            conn.execute(
-                """
-                INSERT INTO documents (id, title, filename, text, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    legacy_chunkless_id,
-                    "Saturn Planet Guide",
-                    None,
-                    "Saturn has bright icy rings.",
-                    legacy_ts,
-                ),
-            )
-
-    embed_calls = 0
-
-    def _counting_embed(texts: list[str], batch_size: int = 32) -> list[list[float]]:
-        nonlocal embed_calls
-        embed_calls += len(texts)
-        return _mock_embed_texts(texts, batch_size=batch_size)
-
-    monkeypatch.setattr(embeddings, "embed_texts", _counting_embed)
-
     db.init_db()
-    assert embed_calls == 2
-    assert vector_store.get_indexed_count() == 2
 
-    # Repeated initialization must neither regenerate embeddings nor duplicate Chroma vectors.
+    with TestClient(app) as client:
+        r_create = client.post(
+            "/documents",
+            json={
+                "title": "Saturn Planet Guide",
+                "text": "Saturn has bright icy rings.",
+            },
+        )
+        assert r_create.status_code == 201
+        doc_id = r_create.json()["doc_id"]
+
+    original_doc = db.get_document(doc_id)
+    assert original_doc is not None
+    assert vector_store.get_indexed_count() == 1
+
+    # Re-running init_db must preserve records, skip embedding generation, and avoid duplicates.
+    def _no_embed(texts: list[str], batch_size: int = 32) -> list[list[float]]:
+        raise AssertionError("init_db must not regenerate embeddings on existing documents")
+
+    monkeypatch.setattr(embeddings, "embed_texts", _no_embed)
     db.init_db()
-    assert embed_calls == 2
-    assert vector_store.get_indexed_count() == 2
 
-    stored_doc = db.get_document(legacy_id)
-    assert stored_doc is not None
-    assert stored_doc["title"] == "Legacy Doc"
-    assert stored_doc["created_at"] == legacy_ts
+    assert db.get_document(doc_id) == original_doc
+    assert vector_store.get_indexed_count() == 1
 
+    # Restore mock embedder for search query verification.
+    monkeypatch.setattr(embeddings, "embed_texts", _mock_embed_texts)
     with TestClient(app) as client:
         r_search = client.post(
             "/search", json={"question": "Which planet has rings?", "k": 3}
         )
         assert r_search.status_code == 200
-        assert r_search.json()["results"][0]["doc_id"] == legacy_chunkless_id
+        assert r_search.json()["results"][0]["doc_id"] == doc_id
 
 
 def test_chroma_directory_loss_rebuilds_from_sqlite_without_model_inference(
@@ -369,7 +317,7 @@ def test_json_txt_md_pdf_and_filtered_search_via_chromadb(
 
         c_json = client.get(f"/documents/{json_id}/chunks")
         assert c_json.status_code == 200
-        assert [c["start_char"] for c in c_json.json()] == [0, 800, 1600, 2400]
+        assert [c["start_char"] for c in c_json.json()] == [0, 800, 1600]
         assert "embedding" not in c_json.json()[0]
         assert "embedding" not in client.get(f"/documents/{txt_id}").json()
 
@@ -414,7 +362,7 @@ def test_json_txt_md_pdf_and_filtered_search_via_chromadb(
         rows = conn.execute(
             "SELECT embedding, embedding_model, chroma_indexed FROM chunks"
         ).fetchall()
-        assert len(rows) == 7
+        assert len(rows) == 6
         for raw_vec, model_name, chroma_indexed in rows:
             assert len(json.loads(raw_vec)) == embeddings.EMBEDDING_DIMENSION
             assert model_name == embeddings.MODEL_NAME
@@ -529,3 +477,33 @@ def test_empty_json_document_search_validation_and_rejected_uploads(
             ).status_code
             == 201
         )
+
+
+def test_search_unexpected_error_is_logged_without_leaking_details(
+    isolated_db: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def _unexpected_failure(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        raise RuntimeError("internal secret db detail")
+
+    monkeypatch.setattr(search, "search", _unexpected_failure)
+
+    with TestClient(app) as client:
+        with caplog.at_level(logging.ERROR, logger="main"):
+            response = client.post(
+                "/search", json={"question": "private user query", "k": 3}
+            )
+
+    assert response.status_code == 500
+    assert response.json() == {
+        "detail": "Semantic search failed due to an internal indexing error."
+    }
+    assert "internal secret db detail" not in response.text
+    assert "Traceback" not in response.text
+
+    error_records = [rec for rec in caplog.records if rec.levelno == logging.ERROR]
+    assert len(error_records) == 1
+    assert error_records[0].exc_info is not None
+    assert "internal secret db detail" in caplog.text
+    assert "private user query" not in caplog.text

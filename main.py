@@ -8,6 +8,7 @@ document filtering.
 """
 
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 from uuid import uuid4
 
@@ -24,12 +25,13 @@ import rag
 import search
 import vector_store
 
+logger = logging.getLogger(__name__)
 MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB upload limit
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """Initialize SQLite storage, backfill embeddings, and sync ChromaDB."""
+    """Initialize SQLite tables and synchronize pending ChromaDB vectors."""
     db.init_db()
     try:
         yield
@@ -324,6 +326,7 @@ def search_documents(
             detail=str(exc),
         ) from exc
     except Exception as exc:
+        logger.exception("Unexpected error during semantic search.")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Semantic search failed due to an internal indexing error.",

@@ -93,63 +93,6 @@ def _deserialize_and_validate_embedding(
     return values
 
 
-def get_chunks_missing_embeddings(
-    db_path: Path | str | None = None,
-) -> list[dict[str, str | int]]:
-    """Return existing chunks whose embedding or embedding_model is missing."""
-    with _get_connection(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT doc_id, chunk_index, text
-            FROM chunks
-            WHERE embedding IS NULL
-               OR TRIM(embedding) = ''
-               OR embedding_model IS NULL
-               OR TRIM(embedding_model) = ''
-            ORDER BY doc_id ASC, chunk_index ASC
-            """
-        ).fetchall()
-
-    return [
-        {
-            "doc_id": row["doc_id"],
-            "chunk_index": row["chunk_index"],
-            "text": row["text"],
-        }
-        for row in rows
-    ]
-
-
-def save_chunk_embeddings(
-    records: Sequence[tuple[str, int, Sequence[float]]],
-    embedding_model: str = embeddings.MODEL_NAME,
-    db_path: Path | str | None = None,
-) -> None:
-    """Persist serialized embeddings for existing chunks in a short transaction."""
-    if not records:
-        return
-
-    rows_to_update = [
-        (
-            _validate_and_serialize_embedding(vector),
-            embedding_model,
-            doc_id,
-            chunk_index,
-        )
-        for doc_id, chunk_index, vector in records
-    ]
-
-    with _get_connection(db_path) as conn:
-        conn.executemany(
-            """
-            UPDATE chunks
-            SET embedding = ?, embedding_model = ?, chroma_indexed = 0
-            WHERE doc_id = ? AND chunk_index = ?
-            """,
-            rows_to_update,
-        )
-
-
 def mark_chunks_indexed(
     records: Sequence[tuple[str, int]],
     db_path: Path | str | None = None,
@@ -242,7 +185,7 @@ def init_db(
     persist_directory: Path | str | None = None,
     sync_vectors: bool = True,
 ) -> None:
-    """Create/migrate schema, backfill chunks/embeddings, and sync ChromaDB."""
+    """Initialize SQLite tables (if missing) and synchronize ChromaDB vectors."""
     resolved_path = resolve_db_path(db_path)
     resolved_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -274,76 +217,6 @@ def init_db(
             )
             """
         )
-
-        # Safe non-destructive schema migration for Checkpoint 4 and 5 databases.
-        existing_columns = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(chunks)").fetchall()
-        }
-        if "embedding" not in existing_columns:
-            conn.execute("ALTER TABLE chunks ADD COLUMN embedding TEXT")
-        if "embedding_model" not in existing_columns:
-            conn.execute("ALTER TABLE chunks ADD COLUMN embedding_model TEXT")
-        if "chroma_indexed" not in existing_columns:
-            conn.execute(
-                "ALTER TABLE chunks ADD COLUMN chroma_indexed INTEGER NOT NULL DEFAULT 0"
-            )
-
-        # Backfill chunks only for pre-existing documents that have no chunks yet.
-        unchunked_docs = conn.execute(
-            """
-            SELECT d.id, d.text
-            FROM documents AS d
-            WHERE d.text != ''
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM chunks AS c
-                  WHERE c.doc_id = d.id
-              )
-            """
-        ).fetchall()
-
-        for row in unchunked_docs:
-            doc_chunks = chunk_text(row["text"])
-            if doc_chunks:
-                conn.executemany(
-                    """
-                    INSERT INTO chunks (doc_id, chunk_index, text, start_char, end_char)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    [
-                        (
-                            row["id"],
-                            chunk["chunk_index"],
-                            chunk["text"],
-                            chunk["start_char"],
-                            chunk["end_char"],
-                        )
-                        for chunk in doc_chunks
-                    ],
-                )
-
-    # Read missing embeddings outside any open write transaction, run model inference
-    # in batches without holding DB locks, then commit each batch briefly.
-    missing_chunks = get_chunks_missing_embeddings(db_path=resolved_path)
-    if missing_chunks:
-        batch_size = embeddings.DEFAULT_BATCH_SIZE
-        for start in range(0, len(missing_chunks), batch_size):
-            batch = missing_chunks[start : start + batch_size]
-            vectors = embeddings.embed_texts([str(item["text"]) for item in batch])
-            if len(vectors) != len(batch):
-                raise RuntimeError(
-                    "Mismatch between missing chunk count and generated embeddings."
-                )
-            updates = [
-                (str(item["doc_id"]), int(item["chunk_index"]), vector)
-                for item, vector in zip(batch, vectors)
-            ]
-            save_chunk_embeddings(
-                records=updates,
-                embedding_model=embeddings.MODEL_NAME,
-                db_path=resolved_path,
-            )
 
     if sync_vectors:
         sync_vector_index(db_path=resolved_path, persist_directory=persist_directory)

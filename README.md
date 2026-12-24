@@ -7,12 +7,12 @@ A beginner-friendly, fully local Retrieval-Augmented Generation (RAG) backend bu
 - **Health Check (`GET /health`)**: Service readiness endpoint.
 - **Document Ingestion (`POST /documents`, `POST /documents/upload`)**: Creates documents from JSON or validates `.txt`, `.md` (UTF-8), and text-based `.pdf` uploads up to `5 MB` via bounded async reads (`5 MB + 1`), extracts text, chunks, embeds, saves to SQLite, and indexes into ChromaDB.
 - **Authoritative SQLite Storage (`db.py`)**: Stores documents, chunks, 384-D JSON embeddings, and a durable `chroma_indexed` flag in `data/documents.db` using native `sqlite3`, parameterized SQL (`?` placeholders), and `PRAGMA foreign_keys = ON`.
-- **Sliding-Window Chunking (`chunking.py`)**: Splits document text into overlapping chunks (default `1000` characters, `200` overlap, step `800`) preserving exact `start_char` and `end_char` offsets.
+- **Sliding-Window Chunking (`chunking.py`)**: Splits document text into overlapping chunks (default `1000` characters, `200` overlap, step `800`), preserving exact `start_char` and `end_char` offsets and stopping immediately when a chunk reaches the end of the document (no redundant trailing chunk).
 - **Local CPU Embeddings (`embeddings.py`)**: Lazily caches `sentence-transformers/all-MiniLM-L6-v2` (384-dimensional normalized vectors) on CPU with batch size `32`.
 - **Persistent ChromaDB Vector Index (`vector_store.py`)**: Stores chunk IDs (`{doc_id}_{chunk_index}`), text, 384-D vectors, and metadata in a persistent `chunks` collection (`data/chroma`, cosine distance).
 - **Semantic Search (`search.py` / `POST /search`)**: Queries ChromaDB for top-`k` relevant chunks globally or restricted to one `doc_id` via metadata filtering.
 - **RAG Question Answering (`rag.py`, `llm.py` / `POST /ask`)**: Retrieves top-`5` chunks, deduplicates redundant overlapping passages, constructs a numbered prompt with grounding and prompt-injection rules, calls local Ollama (`qwen2.5:1.5b`, `temperature=0.0`), validates every inline `[n]` citation (with one bounded retry), and returns verifiable source metadata.
-- **Automatic Migration, Backfill & Recovery**: Upgrades legacy SQLite schemas on startup, backfills missing chunks and embeddings, syncs pending ChromaDB entries, and automatically rebuilds `data/chroma` from SQLite if deleted.
+- **Simple Schema Init & Vector Recovery (`db.py`)**: Creates the `documents` and `chunks` tables cleanly with plain SQL on startup, syncs pending ChromaDB entries (`chroma_indexed = 0`), and automatically rebuilds `data/chroma` from SQLite if deleted.
 
 ## System Architecture
 
