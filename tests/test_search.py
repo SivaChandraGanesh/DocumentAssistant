@@ -97,7 +97,6 @@ def test_search_ranking_top_k_filtering_and_deterministic_tie_breaking(
             {"chunk_index": 0, "text": "chunk b0", "start_char": 0, "end_char": 8},
             {"chunk_index": 1, "text": "chunk b1", "start_char": 11, "end_char": 19},
         ],
-        chunk_embeddings=[v_mid_tie, v_low],
         db_path=test_db,
     )
     db.save_document(
@@ -108,10 +107,22 @@ def test_search_ranking_top_k_filtering_and_deterministic_tie_breaking(
             {"chunk_index": 0, "text": "chunk a0", "start_char": 0, "end_char": 8},
             {"chunk_index": 1, "text": "chunk a1", "start_char": 11, "end_char": 19},
         ],
-        chunk_embeddings=[v_mid_tie, v_high],
         db_path=test_db,
     )
-    db.sync_vector_index(db_path=test_db, persist_directory=test_chroma)
+    # Upsert explicit vectors directly into ChromaDB (no embeddings in SQLite).
+    vector_store.upsert_chunks(
+        [
+            {"doc_id": "doc-b", "chunk_index": 0, "title": "Doc B", "text": "chunk b0", "start_char": 0, "end_char": 8, "embedding": v_mid_tie},
+            {"doc_id": "doc-b", "chunk_index": 1, "title": "Doc B", "text": "chunk b1", "start_char": 11, "end_char": 19, "embedding": v_low},
+            {"doc_id": "doc-a", "chunk_index": 0, "title": "Doc A", "text": "chunk a0", "start_char": 0, "end_char": 8, "embedding": v_mid_tie},
+            {"doc_id": "doc-a", "chunk_index": 1, "title": "Doc A", "text": "chunk a1", "start_char": 11, "end_char": 19, "embedding": v_high},
+        ],
+        persist_directory=test_chroma,
+    )
+    db.mark_chunks_indexed(
+        [("doc-b", 0), ("doc-b", 1), ("doc-a", 0), ("doc-a", 1)],
+        db_path=test_db,
+    )
 
     monkeypatch.setattr(
         embeddings,
@@ -155,9 +166,11 @@ def test_search_ranking_top_k_filtering_and_deterministic_tie_breaking(
     assert all(item["doc_id"] == "doc-b" for item in filtered)
 
 
-def test_search_validation_and_incompatible_model_rejection(
-    isolated_stores: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+def test_search_validation_and_incompatible_collection_model_rejection(
+    isolated_stores: tuple[Path, Path],
 ) -> None:
+    import chromadb
+
     test_db, test_chroma = isolated_stores
     db.init_db(db_path=test_db, persist_directory=test_chroma)
 
@@ -172,20 +185,20 @@ def test_search_validation_and_incompatible_model_rejection(
             "valid", doc_id="   ", db_path=test_db, persist_directory=test_chroma
         )
 
-    db.save_document(
-        doc_id="incompatible-doc",
-        title="Old Model",
-        text="some text",
-        chunks=[{"chunk_index": 0, "text": "some text", "start_char": 0, "end_char": 9}],
-        chunk_embeddings=[_unit_vec({0: 1.0})],
-        embedding_model="other/incompatible-model",
-        db_path=test_db,
-    )
+    # Recreate ChromaDB collection with incompatible model metadata.
+    vector_store.reset_cache()
+    import shutil
 
-    monkeypatch.setattr(
-        embeddings,
-        "embed_texts",
-        lambda texts, batch_size=32: [_unit_vec({0: 1.0}) for _ in texts],
+    shutil.rmtree(test_chroma)
+    client = chromadb.PersistentClient(path=str(test_chroma))
+    client.create_collection(
+        name=vector_store.COLLECTION_NAME,
+        metadata={
+            "hnsw:space": "cosine",
+            "embedding_model": "other/incompatible-model",
+            "embedding_dimension": embeddings.EMBEDDING_DIMENSION,
+        },
+        embedding_function=None,
     )
-    with pytest.raises(ValueError, match="Incompatible embedding model"):
+    with pytest.raises(vector_store.VectorStoreError, match="Incompatible collection embedding model"):
         search.search("some text", db_path=test_db, persist_directory=test_chroma)

@@ -1,8 +1,9 @@
-"""Semantic vector similarity and ChromaDB retrieval (Checkpoint 6).
+"""Semantic vector similarity and ChromaDB retrieval.
 
 Production search queries the persistent ChromaDB ``chunks`` collection
-configured with cosine distance, while keeping ``cosine_similarity`` for
-learning and mathematical unit tests.
+configured with cosine distance, coordinated with SQLite state so deleted or
+pending-deletion documents are never returned. ``cosine_similarity`` is kept
+for learning and mathematical unit tests.
 """
 
 from collections.abc import Sequence
@@ -50,6 +51,56 @@ def cosine_similarity(
     return max(-1.0, min(1.0, similarity))
 
 
+def _ensure_index_ready(
+    doc_id: str | None = None,
+    db_path: Path | str | None = None,
+    persist_directory: Path | str | None = None,
+) -> bool:
+    """Finish pending deletes, recover missing vectors, and report if chunks exist."""
+    db.finalize_pending_deletions(
+        db_path=db_path,
+        persist_directory=persist_directory,
+    )
+
+    if doc_id is not None and not db.is_document_active(doc_id, db_path=db_path):
+        return False
+
+    pending_index = db.count_pending_vector_index(db_path=db_path)
+    active_count = db.count_active_chunks(db_path=db_path)
+    indexed_count = vector_store.get_indexed_count(persist_directory=persist_directory)
+    needs_sync = pending_index > 0 or active_count != indexed_count
+
+    if not needs_sync and doc_id is not None:
+        active_doc_count = db.count_active_chunks(doc_id=doc_id, db_path=db_path)
+        indexed_doc_count = vector_store.get_indexed_count(
+            doc_id=doc_id,
+            persist_directory=persist_directory,
+        )
+        needs_sync = active_doc_count != indexed_doc_count
+
+    if needs_sync:
+        db.sync_vector_index(
+            db_path=db_path,
+            persist_directory=persist_directory,
+        )
+
+    if doc_id is not None:
+        return db.count_active_chunks(doc_id=doc_id, db_path=db_path) > 0
+    return active_count > 0
+
+
+def _results_have_stale_docs(
+    results: Sequence[dict[str, str | int | float]],
+    db_path: Path | str | None = None,
+) -> bool:
+    """Return True if any ChromaDB result belongs to a missing or pending-delete doc."""
+    if not results:
+        return False
+    returned_doc_ids = [str(item["doc_id"]) for item in results]
+    active_doc_ids = db.get_active_doc_ids(returned_doc_ids, db_path=db_path)
+    return any(doc_id not in active_doc_ids for doc_id in returned_doc_ids)
+
+
 def search(
     question: str,
     k: int = DEFAULT_TOP_K,
@@ -77,29 +128,49 @@ def search(
     if doc_id is not None and (not isinstance(doc_id, str) or not doc_id.strip()):
         raise ValueError("doc_id filter must not be empty or whitespace.")
 
-    # Ensure ChromaDB is synchronized with SQLite so failed/lost index entries are
-    # recovered or surface VectorStoreError instead of returning incomplete results.
-    pending_count = db.count_pending_vector_index(db_path=db_path)
-    embedded_count = db.count_embedded_chunks(db_path=db_path)
-    if pending_count > 0 or (
-        embedded_count > 0
-        and vector_store.get_indexed_count(persist_directory=persist_directory)
-        < embedded_count
-    ):
-        db.sync_vector_index(db_path=db_path, persist_directory=persist_directory)
+    with db.storage_lock:
+        if not _ensure_index_ready(
+            doc_id=doc_id,
+            db_path=db_path,
+            persist_directory=persist_directory,
+        ):
+            return []
 
-    if (
-        vector_store.get_indexed_count(
-            doc_id=doc_id, persist_directory=persist_directory
-        )
-        == 0
-    ):
-        return []
-
+    # Run query embedding outside storage_lock so CPU inference does not block deletes.
     query_vectors = embeddings.embed_texts([question])
-    return vector_store.query_chunks(
-        query_embedding=query_vectors[0],
-        k=k,
-        doc_id=doc_id,
-        persist_directory=persist_directory,
-    )
+
+    with db.storage_lock:
+        if not _ensure_index_ready(
+            doc_id=doc_id,
+            db_path=db_path,
+            persist_directory=persist_directory,
+        ):
+            return []
+
+        results = vector_store.query_chunks(
+            query_embedding=query_vectors[0],
+            k=k,
+            doc_id=doc_id,
+            persist_directory=persist_directory,
+        )
+
+        # Guards against equal-count drift where a stale deleted chunk cancels a missing one.
+        if _results_have_stale_docs(results, db_path=db_path):
+            db.sync_vector_index(
+                db_path=db_path,
+                persist_directory=persist_directory,
+            )
+            if doc_id is not None and not db.is_document_active(doc_id, db_path=db_path):
+                return []
+            results = vector_store.query_chunks(
+                query_embedding=query_vectors[0],
+                k=k,
+                doc_id=doc_id,
+                persist_directory=persist_directory,
+            )
+            if _results_have_stale_docs(results, db_path=db_path):
+                raise vector_store.VectorStoreError(
+                    "Stale vector index entries detected; deletion recovery is incomplete."
+                )
+
+        return results

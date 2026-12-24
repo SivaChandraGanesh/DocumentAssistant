@@ -1,18 +1,22 @@
-"""SQLite persistence and vector-sync layer for DocumentAssistant (Checkpoint 6).
+"""SQLite persistence and cross-store consistency layer for DocumentAssistant.
 
-SQLite remains the authoritative persistent source for documents, chunks,
-embeddings, and a durable ``chroma_indexed`` flag so vector index failures
-never lose documents and restarts recover missing ChromaDB entries.
+SQLite is the canonical persistent source for documents, document text,
+canonical chunk text/offsets, and durable cross-store state flags:
+- ``documents.pending_delete``: marks a deletion intent before ChromaDB delete.
+- ``chunks.chroma_indexed``: tracks whether a chunk is synced to ChromaDB.
+
+No embeddings are stored in SQLite; ChromaDB is the sole vector store. If the
+ChromaDB index is lost or out of sync, vectors are regenerated locally from
+canonical SQLite chunk text via ``embeddings.embed_texts``.
 """
 
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import json
-import math
 import os
 from pathlib import Path
 import sqlite3
+import threading
 
 from chunking import chunk_text
 import embeddings
@@ -21,6 +25,15 @@ import vector_store
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_PATH = BASE_DIR / "data" / "documents.db"
 DB_PATH_ENV_VAR = "DOCUMENT_ASSISTANT_DB_PATH"
+
+# Single-process re-entrant lock coordinating SQLite and ChromaDB mutations
+# (upload/index, recovery sync, search checks, and deletion) without holding
+# locks across await boundaries or slow LLM generation.
+storage_lock = threading.RLock()
+
+
+class DeletionError(Exception):
+    """Raised when SQLite deletion finalization fails after ChromaDB removal."""
 
 
 def resolve_db_path(db_path: Path | str | None = None) -> Path:
@@ -54,45 +67,6 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _validate_and_serialize_embedding(
-    vector: Sequence[float],
-    expected_dim: int = embeddings.EMBEDDING_DIMENSION,
-) -> str:
-    """Validate embedding dimension and finiteness, then serialize to JSON."""
-    values = [float(item) for item in vector]
-    if len(values) != expected_dim:
-        raise ValueError(
-            f"Invalid embedding dimension {len(values)}; expected {expected_dim}."
-        )
-    if not all(math.isfinite(val) for val in values):
-        raise ValueError("Embedding contains non-finite values.")
-    return json.dumps(values)
-
-
-def _deserialize_and_validate_embedding(
-    raw_json: str,
-    model_name: str | None,
-    expected_model: str = embeddings.MODEL_NAME,
-    expected_dim: int = embeddings.EMBEDDING_DIMENSION,
-) -> list[float]:
-    """Parse a JSON embedding vector and verify model and dimension consistency."""
-    if model_name != expected_model:
-        raise ValueError(
-            f"Incompatible embedding model '{model_name}'; expected '{expected_model}'."
-        )
-    parsed = json.loads(raw_json)
-    if not isinstance(parsed, list):
-        raise ValueError("Stored embedding must be a JSON list.")
-    values = [float(item) for item in parsed]
-    if len(values) != expected_dim:
-        raise ValueError(
-            f"Stored embedding dimension {len(values)} does not match expected {expected_dim}."
-        )
-    if not all(math.isfinite(val) for val in values):
-        raise ValueError("Stored embedding contains non-finite numerical values.")
-    return values
-
-
 def mark_chunks_indexed(
     records: Sequence[tuple[str, int]],
     db_path: Path | str | None = None,
@@ -101,83 +75,311 @@ def mark_chunks_indexed(
     if not records:
         return
 
+    with storage_lock:
+        with _get_connection(db_path) as conn:
+            conn.executemany(
+                """
+                UPDATE chunks
+                SET chroma_indexed = 1
+                WHERE doc_id = ? AND chunk_index = ?
+                """,
+                list(records),
+            )
+
+
+def get_pending_deletion_ids(db_path: Path | str | None = None) -> list[str]:
+    """Return document IDs marked with durable pending deletion intent."""
     with _get_connection(db_path) as conn:
-        conn.executemany(
+        rows = conn.execute(
             """
-            UPDATE chunks
-            SET chroma_indexed = 1
-            WHERE doc_id = ? AND chunk_index = ?
-            """,
-            list(records),
+            SELECT id
+            FROM documents
+            WHERE pending_delete = 1
+            ORDER BY id ASC
+            """
+        ).fetchall()
+    return [str(row["id"]) for row in rows]
+
+
+def _remove_document_from_sqlite(
+    doc_id: str,
+    db_path: Path | str | None = None,
+) -> None:
+    """Delete a document's chunks and parent record in a single SQLite transaction."""
+    try:
+        with _get_connection(db_path) as conn:
+            conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+            conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+    except sqlite3.Error as exc:
+        raise DeletionError(
+            "ChromaDB chunks were deleted, but SQLite finalization failed; "
+            "deletion remains pending for retry."
+        ) from exc
+
+
+def finalize_pending_deletions(
+    db_path: Path | str | None = None,
+    persist_directory: Path | str | None = None,
+) -> int:
+    """Finish all durable pending deletions in ChromaDB and then SQLite."""
+    with storage_lock:
+        pending_ids = get_pending_deletion_ids(db_path=db_path)
+        for doc_id in pending_ids:
+            vector_store.delete_document_chunks(
+                doc_id=doc_id,
+                persist_directory=persist_directory,
+            )
+            _remove_document_from_sqlite(doc_id=doc_id, db_path=db_path)
+        return len(pending_ids)
+
+
+def delete_document(
+    doc_id: str,
+    db_path: Path | str | None = None,
+    persist_directory: Path | str | None = None,
+) -> bool:
+    """Safely delete a document from ChromaDB and SQLite using pending-delete intent.
+
+    Sequence:
+    1. Check SQLite for the document; return ``False`` if it does not exist.
+    2. Durably set ``pending_delete = 1`` in SQLite so retrieval excludes it.
+    3. Delete matching ChromaDB chunks and verify none remain.
+    4. Remove SQLite chunk rows and parent document row in one transaction.
+
+    Returns:
+        ``True`` after confirmed removal from both stores, or ``False`` if not found.
+
+    Raises:
+        vector_store.VectorStoreError: If ChromaDB deletion fails or is incomplete.
+        DeletionError: If SQLite finalization fails after ChromaDB deletion.
+    """
+    with storage_lock:
+        with _get_connection(db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT id, pending_delete
+                FROM documents
+                WHERE id = ?
+                """,
+                (doc_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            if int(row["pending_delete"]) == 0:
+                conn.execute(
+                    """
+                    UPDATE documents
+                    SET pending_delete = 1
+                    WHERE id = ?
+                    """,
+                    (doc_id,),
+                )
+
+        # If ChromaDB deletion fails or is incomplete, pending_delete stays 1 so
+        # retrieval excludes the document and retries complete cleanly.
+        vector_store.delete_document_chunks(
+            doc_id=doc_id,
+            persist_directory=persist_directory,
         )
+
+        # If SQLite finalization fails here, pending_delete stays 1 so recovery
+        # never resurrects the document and retries complete cleanly.
+        _remove_document_from_sqlite(doc_id=doc_id, db_path=db_path)
+        return True
 
 
 def count_pending_vector_index(db_path: Path | str | None = None) -> int:
-    """Count SQLite chunks that have embeddings but are pending ChromaDB indexing."""
+    """Count active SQLite chunks that still need indexing into ChromaDB."""
     with _get_connection(db_path) as conn:
         row = conn.execute(
             """
             SELECT COUNT(*) AS pending_count
-            FROM chunks
-            WHERE embedding IS NOT NULL
-              AND chroma_indexed = 0
+            FROM chunks AS c
+            INNER JOIN documents AS d ON d.id = c.doc_id
+            WHERE d.pending_delete = 0
+              AND c.chroma_indexed = 0
             """
         ).fetchone()
     return int(row["pending_count"]) if row is not None else 0
 
 
-def count_embedded_chunks(db_path: Path | str | None = None) -> int:
-    """Count all SQLite chunks that hold a stored embedding vector."""
+def count_active_chunks(
+    doc_id: str | None = None,
+    db_path: Path | str | None = None,
+) -> int:
+    """Count canonical chunks belonging to non-deleted documents in SQLite."""
     with _get_connection(db_path) as conn:
-        row = conn.execute(
-            """
-            SELECT COUNT(*) AS total_count
-            FROM chunks
-            WHERE embedding IS NOT NULL
-            """
-        ).fetchone()
+        if doc_id is None:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS total_count
+                FROM chunks AS c
+                INNER JOIN documents AS d ON d.id = c.doc_id
+                WHERE d.pending_delete = 0
+                """
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS total_count
+                FROM chunks AS c
+                INNER JOIN documents AS d ON d.id = c.doc_id
+                WHERE d.pending_delete = 0
+                  AND c.doc_id = ?
+                """,
+                (doc_id,),
+            ).fetchone()
     return int(row["total_count"]) if row is not None else 0
+
+
+def get_active_doc_ids(
+    doc_ids: Sequence[str],
+    db_path: Path | str | None = None,
+) -> set[str]:
+    """Return the subset of ``doc_ids`` that exist and are not pending deletion."""
+    unique_ids = list(dict.fromkeys(doc_ids))
+    if not unique_ids:
+        return set()
+
+    placeholders = ", ".join("?" for _ in unique_ids)
+    with _get_connection(db_path) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT id
+            FROM documents
+            WHERE pending_delete = 0
+              AND id IN ({placeholders})
+            """,
+            unique_ids,
+        ).fetchall()
+    return {str(row["id"]) for row in rows}
+
+
+def is_document_active(
+    doc_id: str,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Return ``True`` if ``doc_id`` exists in SQLite and is not pending deletion."""
+    return doc_id in get_active_doc_ids([doc_id], db_path=db_path)
+
+
+def get_active_chunks(db_path: Path | str | None = None) -> list[dict[str, str | int]]:
+    """Return canonical chunk text and metadata for all non-deleted documents."""
+    with _get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                c.doc_id,
+                d.title,
+                c.chunk_index,
+                c.text,
+                c.start_char,
+                c.end_char,
+                c.chroma_indexed
+            FROM chunks AS c
+            INNER JOIN documents AS d ON d.id = c.doc_id
+            WHERE d.pending_delete = 0
+            ORDER BY c.doc_id ASC, c.chunk_index ASC
+            """
+        ).fetchall()
+
+    return [
+        {
+            "doc_id": str(row["doc_id"]),
+            "title": str(row["title"]),
+            "chunk_index": int(row["chunk_index"]),
+            "text": str(row["text"]),
+            "start_char": int(row["start_char"]),
+            "end_char": int(row["end_char"]),
+            "chroma_indexed": int(row["chroma_indexed"]),
+        }
+        for row in rows
+    ]
 
 
 def sync_vector_index(
     db_path: Path | str | None = None,
     persist_directory: Path | str | None = None,
-    batch_size: int = vector_store.DEFAULT_BATCH_SIZE,
+    batch_size: int = embeddings.DEFAULT_BATCH_SIZE,
 ) -> int:
-    """Ensure every embedded SQLite chunk exists in ChromaDB and mark indexed.
+    """Reconcile ChromaDB with canonical SQLite state using exact ID-set checks.
 
-    Detects both pending chunks (``chroma_indexed = 0``) and chunks missing from
-    ChromaDB (e.g., if the ChromaDB storage directory was lost) and upserts them
-    in batches using existing SQLite embeddings without regenerating vectors.
+    1. Finishes any pending deletions so deleted docs are never resurrected.
+    2. Removes stale/orphaned ChromaDB IDs absent from active SQLite chunks.
+    3. Regenerates local embeddings only for active chunks missing from ChromaDB
+       or marked ``chroma_indexed = 0``, upserts them, and marks them indexed.
     """
-    all_embedded = get_indexed_chunks(db_path=db_path)
-    if not all_embedded:
-        # Ensure collection exists even when database has no chunks yet.
-        vector_store.get_collection(persist_directory)
-        return 0
+    if batch_size <= 0:
+        raise ValueError("batch_size must be greater than 0.")
 
-    existing_ids = vector_store.get_indexed_ids(persist_directory=persist_directory)
-    chunks_to_upsert = [
-        item
-        for item in all_embedded
-        if f"{item['doc_id']}_{item['chunk_index']}" not in existing_ids
-        or int(item["chroma_indexed"]) == 0  # type: ignore[arg-type]
-    ]
-    if not chunks_to_upsert:
-        return 0
+    with storage_lock:
+        finalize_pending_deletions(
+            db_path=db_path,
+            persist_directory=persist_directory,
+        )
 
-    upserted = vector_store.upsert_chunks(
-        chunks_to_upsert,
-        batch_size=batch_size,
-        persist_directory=persist_directory,
-    )
-    to_mark = [
-        (str(item["doc_id"]), int(item["chunk_index"]))  # type: ignore[arg-type]
-        for item in chunks_to_upsert
-        if int(item["chroma_indexed"]) == 0  # type: ignore[arg-type]
-    ]
-    mark_chunks_indexed(to_mark, db_path=db_path)
-    return upserted
+        active_chunks = get_active_chunks(db_path=db_path)
+        expected_ids = {
+            vector_store.format_chunk_id(
+                str(item["doc_id"]), int(item["chunk_index"])
+            )
+            for item in active_chunks
+        }
+        existing_ids = vector_store.get_indexed_ids(persist_directory=persist_directory)
+
+        stale_ids = sorted(existing_ids - expected_ids)
+        if stale_ids:
+            vector_store.delete_chunk_ids(
+                stale_ids,
+                persist_directory=persist_directory,
+            )
+
+        chunks_to_index = [
+            item
+            for item in active_chunks
+            if vector_store.format_chunk_id(
+                str(item["doc_id"]), int(item["chunk_index"])
+            )
+            not in existing_ids
+            or int(item["chroma_indexed"]) == 0
+        ]
+        if not chunks_to_index:
+            return 0
+
+        total_upserted = 0
+        for start in range(0, len(chunks_to_index), batch_size):
+            batch = chunks_to_index[start : start + batch_size]
+            vectors = embeddings.embed_texts([str(item["text"]) for item in batch])
+            if len(vectors) != len(batch):
+                raise RuntimeError(
+                    "Mismatch between chunk count and generated embeddings."
+                )
+
+            records = [
+                {
+                    "doc_id": item["doc_id"],
+                    "chunk_index": item["chunk_index"],
+                    "title": item["title"],
+                    "text": item["text"],
+                    "start_char": item["start_char"],
+                    "end_char": item["end_char"],
+                    "embedding": vector,
+                }
+                for item, vector in zip(batch, vectors)
+            ]
+            total_upserted += vector_store.upsert_chunks(
+                records,
+                batch_size=vector_store.DEFAULT_BATCH_SIZE,
+                persist_directory=persist_directory,
+            )
+            to_mark = [
+                (str(item["doc_id"]), int(item["chunk_index"]))
+                for item in batch
+                if int(item["chroma_indexed"]) == 0
+            ]
+            mark_chunks_indexed(to_mark, db_path=db_path)
+
+        return total_upserted
 
 
 def init_db(
@@ -185,41 +387,44 @@ def init_db(
     persist_directory: Path | str | None = None,
     sync_vectors: bool = True,
 ) -> None:
-    """Initialize SQLite tables (if missing) and synchronize ChromaDB vectors."""
+    """Initialize SQLite tables (if missing) and reconcile ChromaDB state."""
     resolved_path = resolve_db_path(db_path)
     resolved_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with _get_connection(resolved_path) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS documents (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                filename TEXT,
-                text TEXT NOT NULL,
-                created_at TEXT NOT NULL
+    with storage_lock:
+        with _get_connection(resolved_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS documents (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    filename TEXT,
+                    text TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    pending_delete INTEGER NOT NULL DEFAULT 0
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS chunks (
-                doc_id TEXT NOT NULL,
-                chunk_index INTEGER NOT NULL,
-                text TEXT NOT NULL,
-                start_char INTEGER NOT NULL,
-                end_char INTEGER NOT NULL,
-                embedding TEXT,
-                embedding_model TEXT,
-                chroma_indexed INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (doc_id, chunk_index),
-                FOREIGN KEY (doc_id) REFERENCES documents (id)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chunks (
+                    doc_id TEXT NOT NULL,
+                    chunk_index INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    start_char INTEGER NOT NULL,
+                    end_char INTEGER NOT NULL,
+                    chroma_indexed INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (doc_id, chunk_index),
+                    FOREIGN KEY (doc_id) REFERENCES documents (id) ON DELETE CASCADE
+                )
+                """
             )
-            """
-        )
 
-    if sync_vectors:
-        sync_vector_index(db_path=resolved_path, persist_directory=persist_directory)
+        if sync_vectors:
+            sync_vector_index(
+                db_path=resolved_path,
+                persist_directory=persist_directory,
+            )
 
 
 def save_document(
@@ -230,56 +435,39 @@ def save_document(
     created_at: str | None = None,
     db_path: Path | str | None = None,
     chunks: Sequence[Mapping[str, object]] | None = None,
-    chunk_embeddings: Sequence[Sequence[float]] | None = None,
-    embedding_model: str = embeddings.MODEL_NAME,
 ) -> dict[str, str | None]:
-    """Insert a document, its chunks, and optional embeddings atomically."""
+    """Insert a document and its canonical chunks atomically (no embeddings)."""
     timestamp = created_at or _utc_now_iso()
     chunks_to_save = chunk_text(text) if chunks is None else chunks
 
-    if chunk_embeddings is not None:
-        if len(chunk_embeddings) != len(chunks_to_save):
-            raise ValueError(
-                "Number of chunk embeddings must match the number of chunks."
-            )
-        serialized_vectors = [
-            _validate_and_serialize_embedding(vector) for vector in chunk_embeddings
-        ]
-        model_for_rows: str | None = embedding_model
-    else:
-        serialized_vectors = [None] * len(chunks_to_save)
-        model_for_rows = None
-
-    with _get_connection(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO documents (id, title, filename, text, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (doc_id, title, filename, text, timestamp),
-        )
-        if chunks_to_save:
-            conn.executemany(
+    with storage_lock:
+        with _get_connection(db_path) as conn:
+            conn.execute(
                 """
-                INSERT INTO chunks (
-                    doc_id, chunk_index, text, start_char, end_char,
-                    embedding, embedding_model, chroma_indexed
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                INSERT INTO documents (id, title, filename, text, created_at, pending_delete)
+                VALUES (?, ?, ?, ?, ?, 0)
                 """,
-                [
-                    (
-                        doc_id,
-                        chunk["chunk_index"],
-                        chunk["text"],
-                        chunk["start_char"],
-                        chunk["end_char"],
-                        vec_json,
-                        model_for_rows if vec_json is not None else None,
-                    )
-                    for chunk, vec_json in zip(chunks_to_save, serialized_vectors)
-                ],
+                (doc_id, title, filename, text, timestamp),
             )
+            if chunks_to_save:
+                conn.executemany(
+                    """
+                    INSERT INTO chunks (
+                        doc_id, chunk_index, text, start_char, end_char, chroma_indexed
+                    )
+                    VALUES (?, ?, ?, ?, ?, 0)
+                    """,
+                    [
+                        (
+                            doc_id,
+                            chunk["chunk_index"],
+                            chunk["text"],
+                            chunk["start_char"],
+                            chunk["end_char"],
+                        )
+                        for chunk in chunks_to_save
+                    ],
+                )
 
     return {
         "doc_id": doc_id,
@@ -293,13 +481,14 @@ def get_document(
     doc_id: str,
     db_path: Path | str | None = None,
 ) -> dict[str, str | None] | None:
-    """Retrieve a single document by ID, or return None if it does not exist."""
+    """Retrieve an active document by ID, or return None if missing or pending delete."""
     with _get_connection(db_path) as conn:
         row = conn.execute(
             """
             SELECT id, title, filename, text, created_at
             FROM documents
             WHERE id = ?
+              AND pending_delete = 0
             """,
             (doc_id,),
         ).fetchone()
@@ -317,12 +506,13 @@ def get_document(
 
 
 def list_documents(db_path: Path | str | None = None) -> list[dict[str, str]]:
-    """Return metadata for all documents ordered newest-first without full text."""
+    """Return metadata for active documents ordered newest-first without full text."""
     with _get_connection(db_path) as conn:
         rows = conn.execute(
             """
             SELECT id, title, created_at
             FROM documents
+            WHERE pending_delete = 0
             ORDER BY created_at DESC, rowid DESC
             """
         ).fetchall()
@@ -341,14 +531,16 @@ def get_document_chunks(
     doc_id: str,
     db_path: Path | str | None = None,
 ) -> list[dict[str, str | int]]:
-    """Return all chunks for a document ordered by ascending chunk_index."""
+    """Return all chunks for an active document ordered by ascending chunk_index."""
     with _get_connection(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT chunk_index, text, start_char, end_char
-            FROM chunks
-            WHERE doc_id = ?
-            ORDER BY chunk_index ASC
+            SELECT c.chunk_index, c.text, c.start_char, c.end_char
+            FROM chunks AS c
+            INNER JOIN documents AS d ON d.id = c.doc_id
+            WHERE c.doc_id = ?
+              AND d.pending_delete = 0
+            ORDER BY c.chunk_index ASC
             """,
             (doc_id,),
         ).fetchall()
@@ -362,53 +554,3 @@ def get_document_chunks(
         }
         for row in rows
     ]
-
-
-def get_indexed_chunks(
-    expected_model: str = embeddings.MODEL_NAME,
-    expected_dim: int = embeddings.EMBEDDING_DIMENSION,
-    db_path: Path | str | None = None,
-) -> list[dict[str, object]]:
-    """Return stored chunks with validated embedding vectors and document titles."""
-    with _get_connection(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT
-                c.doc_id,
-                d.title,
-                c.chunk_index,
-                c.text,
-                c.start_char,
-                c.end_char,
-                c.embedding,
-                c.embedding_model,
-                c.chroma_indexed
-            FROM chunks AS c
-            INNER JOIN documents AS d ON d.id = c.doc_id
-            WHERE c.embedding IS NOT NULL
-            ORDER BY c.doc_id ASC, c.chunk_index ASC
-            """
-        ).fetchall()
-
-    indexed: list[dict[str, object]] = []
-    for row in rows:
-        vector = _deserialize_and_validate_embedding(
-            raw_json=str(row["embedding"]),
-            model_name=row["embedding_model"],
-            expected_model=expected_model,
-            expected_dim=expected_dim,
-        )
-        indexed.append(
-            {
-                "doc_id": row["doc_id"],
-                "title": row["title"],
-                "chunk_index": row["chunk_index"],
-                "text": row["text"],
-                "start_char": row["start_char"],
-                "end_char": row["end_char"],
-                "embedding": vector,
-                "chroma_indexed": int(row["chroma_indexed"]),
-            }
-        )
-
-    return indexed

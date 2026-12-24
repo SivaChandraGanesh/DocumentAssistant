@@ -1,13 +1,12 @@
-"""Automated SQLite, ChromaDB, and FastAPI integration tests (Checkpoints 4–6).
+"""Automated SQLite, ChromaDB, and FastAPI integration tests.
 
 Uses isolated temporary SQLite and ChromaDB directories plus controlled
 deterministic mock embeddings so integration tests verify persistence,
-migration, backfill, recovery, and HTTP endpoints quickly.
+Chroma-only vector storage, recovery via local re-embedding, and HTTP endpoints.
 """
 
 from contextlib import closing
 import io
-import json
 import logging
 from pathlib import Path
 import shutil
@@ -110,12 +109,26 @@ def test_init_db_creates_tables_and_chroma_collection(
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             ).fetchall()
         }
-        cols = {
+        doc_cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(documents)").fetchall()
+        }
+        chunk_cols = {
             row[1]
             for row in conn.execute("PRAGMA table_info(chunks)").fetchall()
         }
         assert {"documents", "chunks"}.issubset(tables)
-        assert {"embedding", "embedding_model", "chroma_indexed"}.issubset(cols)
+        assert "pending_delete" in doc_cols
+        assert chunk_cols == {
+            "doc_id",
+            "chunk_index",
+            "text",
+            "start_char",
+            "end_char",
+            "chroma_indexed",
+        }
+        assert "embedding" not in chunk_cols
+        assert "embedding_model" not in chunk_cols
 
     assert test_chroma.exists()
     assert vector_store.get_indexed_count() == 0
@@ -162,37 +175,42 @@ def test_init_db_is_idempotent_and_preserves_existing_documents(
         assert r_search.json()["results"][0]["doc_id"] == doc_id
 
 
-def test_chroma_directory_loss_rebuilds_from_sqlite_without_model_inference(
+def test_chroma_directory_loss_rebuilds_by_reembedding_sqlite_text(
     isolated_db: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     test_db, test_chroma = isolated_db
+    doc_text = "Machine learning models learn patterns from training data."
 
     with TestClient(app) as client:
         r1 = client.post(
             "/documents",
-            json={
-                "title": "ML Guide",
-                "text": "Machine learning models learn patterns from training data.",
-            },
+            json={"title": "ML Guide", "text": doc_text},
         )
         assert r1.status_code == 201
         doc_id = r1.json()["doc_id"]
-        assert vector_store.get_indexed_count() == 1
+        assert vector_store.get_indexed_ids() == {f"{doc_id}:0"}
 
-    # Delete the ChromaDB folder completely while SQLite remains intact.
+    # Delete the ChromaDB folder completely while SQLite canonical text remains intact.
     vector_store.reset_cache()
     shutil.rmtree(test_chroma)
     assert not test_chroma.exists()
 
-    # Forbid calling embed_texts during recovery to prove stored SQLite vectors are reused.
-    def _no_regen(texts: list[str], batch_size: int = 32) -> list[list[float]]:
-        raise AssertionError("Should rebuild ChromaDB from SQLite without regenerating embeddings")
+    embedded_inputs: list[list[str]] = []
 
-    monkeypatch.setattr(embeddings, "embed_texts", _no_regen)
+    def _recording_embed(texts: list[str], batch_size: int = 32) -> list[list[float]]:
+        embedded_inputs.append(list(texts))
+        return _mock_embed_texts(texts, batch_size=batch_size)
+
+    monkeypatch.setattr(embeddings, "embed_texts", _recording_embed)
     rebuilt = db.sync_vector_index()
     assert rebuilt == 1
-    assert vector_store.get_indexed_count() == 1
+    assert embedded_inputs == [[doc_text]]
+    assert vector_store.get_indexed_ids() == {f"{doc_id}:0"}
     assert db.get_document(doc_id) is not None
+
+    # A subsequent sync when ChromaDB is already consistent must NOT re-embed.
+    assert db.sync_vector_index() == 0
+    assert len(embedded_inputs) == 1
 
 
 def test_failed_chroma_indexing_preserves_sqlite_and_recovers_on_retry(
@@ -360,13 +378,14 @@ def test_json_txt_md_pdf_and_filtered_search_via_chromadb(
 
     with closing(sqlite3.connect(test_db)) as conn:
         rows = conn.execute(
-            "SELECT embedding, embedding_model, chroma_indexed FROM chunks"
+            "SELECT doc_id, chunk_index, chroma_indexed FROM chunks"
         ).fetchall()
         assert len(rows) == 6
-        for raw_vec, model_name, chroma_indexed in rows:
-            assert len(json.loads(raw_vec)) == embeddings.EMBEDDING_DIMENSION
-            assert model_name == embeddings.MODEL_NAME
+        expected_ids = set()
+        for doc_id_row, chunk_idx, chroma_indexed in rows:
             assert chroma_indexed == 1
+            expected_ids.add(f"{doc_id_row}:{chunk_idx}")
+        assert vector_store.get_indexed_ids() == expected_ids
 
 
 def test_failed_embedding_generation_does_not_partially_save_document(

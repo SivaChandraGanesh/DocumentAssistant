@@ -1,10 +1,11 @@
-"""DocumentAssistant FastAPI application (Checkpoint 6).
+"""DocumentAssistant FastAPI application.
 
 Provides a SQLite + ChromaDB-backed API for checking service health, creating
 documents from JSON payloads, uploading validated .txt, .md, and .pdf files,
-chunking and embedding text automatically, listing metadata, retrieving
-documents or chunks, and running persistent semantic vector search with optional
-document filtering.
+chunking and embedding text locally, storing canonical text in SQLite and
+vectors in ChromaDB, deleting documents across both stores safely, running
+semantic vector search with optional document filtering, and answering
+questions with grounded source citations.
 """
 
 from contextlib import asynccontextmanager
@@ -12,7 +13,7 @@ import logging
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import FastAPI, File, HTTPException, UploadFile, status
+from fastapi import FastAPI, File, HTTPException, Response, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator
 
@@ -102,32 +103,42 @@ class AskRequest(BaseModel):
         return value
 
 
-def _index_document_chunks(
+def _persist_and_index_document(
     doc_id: str,
     title: str,
+    text: str,
+    filename: str | None,
     chunks: list[dict[str, str | int]],
     chunk_vectors: list[list[float]],
 ) -> None:
-    """Upsert document chunks into ChromaDB and mark them indexed in SQLite."""
-    if not chunks:
-        return
+    """Persist canonical SQLite rows and index vectors into ChromaDB under storage_lock."""
+    with db.storage_lock:
+        db.save_document(
+            doc_id=doc_id,
+            title=title,
+            text=text,
+            filename=filename,
+            chunks=chunks,
+        )
+        if not chunks:
+            return
 
-    records = [
-        {
-            "doc_id": doc_id,
-            "chunk_index": chunk["chunk_index"],
-            "title": title,
-            "text": chunk["text"],
-            "start_char": chunk["start_char"],
-            "end_char": chunk["end_char"],
-            "embedding": vector,
-        }
-        for chunk, vector in zip(chunks, chunk_vectors)
-    ]
-    vector_store.upsert_chunks(records)
-    db.mark_chunks_indexed(
-        [(doc_id, int(chunk["chunk_index"])) for chunk in chunks]
-    )
+        records = [
+            {
+                "doc_id": doc_id,
+                "chunk_index": chunk["chunk_index"],
+                "title": title,
+                "text": chunk["text"],
+                "start_char": chunk["start_char"],
+                "end_char": chunk["end_char"],
+                "embedding": vector,
+            }
+            for chunk, vector in zip(chunks, chunk_vectors)
+        ]
+        vector_store.upsert_chunks(records)
+        db.mark_chunks_indexed(
+            [(doc_id, int(chunk["chunk_index"])) for chunk in chunks]
+        )
 
 
 @app.get("/health")
@@ -153,18 +164,15 @@ def create_document(document: DocumentIn) -> dict[str, str]:
             detail=str(exc),
         ) from exc
 
-    db.save_document(
-        doc_id=doc_id,
-        title=document.title,
-        text=document.text,
-        filename=None,
-        chunks=chunks,
-        chunk_embeddings=chunk_vectors,
-        embedding_model=embeddings.MODEL_NAME,
-    )
-
     try:
-        _index_document_chunks(doc_id, document.title, chunks, chunk_vectors)
+        _persist_and_index_document(
+            doc_id=doc_id,
+            title=document.title,
+            text=document.text,
+            filename=None,
+            chunks=chunks,
+            chunk_vectors=chunk_vectors,
+        )
     except vector_store.VectorStoreError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -239,21 +247,12 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, str | int]:
             detail=str(exc),
         ) from exc
 
-    await run_in_threadpool(
-        db.save_document,
-        doc_id=doc_id,
-        title=safe_filename,
-        text=text,
-        filename=safe_filename,
-        chunks=chunks,
-        chunk_embeddings=chunk_vectors,
-        embedding_model=embeddings.MODEL_NAME,
-    )
-
     try:
         await run_in_threadpool(
-            _index_document_chunks,
+            _persist_and_index_document,
             doc_id,
+            safe_filename,
+            text,
             safe_filename,
             chunks,
             chunk_vectors,
@@ -304,6 +303,31 @@ def get_document_chunks(doc_id: str) -> list[dict[str, str | int]]:
     return db.get_document_chunks(doc_id)
 
 
+@app.delete("/documents/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_document(doc_id: str) -> Response:
+    """Delete a document from ChromaDB and SQLite with durable recovery intent."""
+    try:
+        deleted = db.delete_document(doc_id)
+    except (vector_store.VectorStoreError, db.DeletionError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error during document deletion.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Document deletion failed due to an internal server error.",
+        ) from exc
+
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document with ID '{doc_id}' was not found.",
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @app.post("/search")
 def search_documents(
     payload: SearchRequest,
@@ -315,7 +339,11 @@ def search_documents(
             k=payload.k,
             doc_id=payload.doc_id,
         )
-    except (embeddings.EmbeddingError, vector_store.VectorStoreError) as exc:
+    except (
+        embeddings.EmbeddingError,
+        vector_store.VectorStoreError,
+        db.DeletionError,
+    ) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
@@ -345,6 +373,7 @@ def ask_documents(payload: AskRequest) -> dict[str, object]:
     except (
         embeddings.EmbeddingError,
         vector_store.VectorStoreError,
+        db.DeletionError,
         llm.LLMUnavailableError,
     ) as exc:
         raise HTTPException(

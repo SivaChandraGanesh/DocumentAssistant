@@ -1,9 +1,10 @@
-"""Unit and persistence tests for ChromaDB vector_store.py (Checkpoint 6)."""
+"""Unit and persistence tests for ChromaDB vector_store.py."""
 
 import math
 from pathlib import Path
 import shutil
 
+import chromadb
 import numpy as np
 import pytest
 
@@ -73,7 +74,7 @@ def test_explicit_upsert_chunk_ids_metadata_idempotency_and_reopen_persistence(
     # Idempotent re-upsert must not duplicate chunk entries.
     assert vector_store.upsert_chunks(records, batch_size=2) == 2
     assert vector_store.get_indexed_count() == 2
-    assert vector_store.get_indexed_ids() == {"doc-ml_0", "doc-space_0"}
+    assert vector_store.get_indexed_ids() == {"doc-ml:0", "doc-space:0"}
 
     # Reopen PersistentClient from disk after clearing in-memory cache.
     vector_store.reset_cache()
@@ -174,3 +175,89 @@ def test_directory_recovery_recreates_missing_store(chroma_dir: Path) -> None:
 
     # Re-accessing creates a fresh empty collection cleanly.
     assert vector_store.get_indexed_count() == 0
+
+
+def test_delete_document_chunks_and_partial_delete_detection(
+    chroma_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vec = _unit_vec({0: 1.0})
+    vector_store.upsert_chunks(
+        [
+            {
+                "doc_id": "doc-1",
+                "chunk_index": 0,
+                "title": "One",
+                "text": "Chunk 0",
+                "start_char": 0,
+                "end_char": 7,
+                "embedding": vec,
+            },
+            {
+                "doc_id": "doc-1",
+                "chunk_index": 1,
+                "title": "One",
+                "text": "Chunk 1",
+                "start_char": 7,
+                "end_char": 14,
+                "embedding": vec,
+            },
+            {
+                "doc_id": "doc-2",
+                "chunk_index": 0,
+                "title": "Two",
+                "text": "Keep me",
+                "start_char": 0,
+                "end_char": 7,
+                "embedding": vec,
+            },
+        ]
+    )
+    assert vector_store.get_indexed_ids() == {"doc-1:0", "doc-1:1", "doc-2:0"}
+
+    # Simulate partial delete where one chunk remains in ChromaDB.
+    collection = vector_store.get_collection()
+    original_delete = collection.delete
+
+    def _partial_delete(*args: object, **kwargs: object) -> None:
+        original_delete(ids=["doc-1:0"])
+
+    monkeypatch.setattr(collection, "delete", _partial_delete)
+    with pytest.raises(vector_store.VectorStoreError, match="Incomplete ChromaDB deletion"):
+        vector_store.delete_document_chunks("doc-1")
+    assert vector_store.get_indexed_ids() == {"doc-1:1", "doc-2:0"}
+
+    # Restoring delete finishes doc-1 removal without touching doc-2.
+    monkeypatch.setattr(collection, "delete", original_delete)
+    vector_store.delete_document_chunks("doc-1")
+    assert vector_store.get_indexed_ids() == {"doc-2:0"}
+
+
+def test_legacy_underscore_chunk_ids_are_rejected(chroma_dir: Path) -> None:
+    client = chromadb.PersistentClient(path=str(chroma_dir))
+    legacy_collection = client.get_or_create_collection(
+        name=vector_store.COLLECTION_NAME,
+        metadata={
+            "hnsw:space": "cosine",
+            "embedding_model": embeddings.MODEL_NAME,
+            "embedding_dimension": embeddings.EMBEDDING_DIMENSION,
+        },
+        embedding_function=None,
+    )
+    legacy_collection.upsert(
+        ids=["legacy_0"],
+        embeddings=[_unit_vec({0: 1.0})],
+        documents=["old format chunk"],
+        metadatas=[
+            {
+                "doc_id": "legacy",
+                "chunk_index": 0,
+                "title": "Legacy",
+                "start_char": 0,
+                "end_char": 16,
+            }
+        ],
+    )
+    vector_store.reset_cache()
+
+    with pytest.raises(vector_store.VectorStoreError, match="legacy"):
+        vector_store.get_collection()

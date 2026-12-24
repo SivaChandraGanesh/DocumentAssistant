@@ -6,13 +6,14 @@ A beginner-friendly, fully local Retrieval-Augmented Generation (RAG) backend bu
 
 - **Health Check (`GET /health`)**: Service readiness endpoint.
 - **Document Ingestion (`POST /documents`, `POST /documents/upload`)**: Creates documents from JSON or validates `.txt`, `.md` (UTF-8), and text-based `.pdf` uploads up to `5 MB` via bounded async reads (`5 MB + 1`), extracts text, chunks, embeds, saves to SQLite, and indexes into ChromaDB.
-- **Authoritative SQLite Storage (`db.py`)**: Stores documents, chunks, 384-D JSON embeddings, and a durable `chroma_indexed` flag in `data/documents.db` using native `sqlite3`, parameterized SQL (`?` placeholders), and `PRAGMA foreign_keys = ON`.
+- **Authoritative SQLite Storage (`db.py`)**: Stores documents, canonical chunk text/offsets, `pending_delete`, and `chroma_indexed` flags in `data/documents.db` using native `sqlite3`, parameterized SQL (`?` placeholders), and `PRAGMA foreign_keys = ON` (`ON DELETE CASCADE`). **No embeddings are stored in SQLite.**
 - **Sliding-Window Chunking (`chunking.py`)**: Splits document text into overlapping chunks (default `1000` characters, `200` overlap, step `800`), preserving exact `start_char` and `end_char` offsets and stopping immediately when a chunk reaches the end of the document (no redundant trailing chunk).
 - **Local CPU Embeddings (`embeddings.py`)**: Lazily caches `sentence-transformers/all-MiniLM-L6-v2` (384-dimensional normalized vectors) on CPU with batch size `32`.
-- **Persistent ChromaDB Vector Index (`vector_store.py`)**: Stores chunk IDs (`{doc_id}_{chunk_index}`), text, 384-D vectors, and metadata in a persistent `chunks` collection (`data/chroma`, cosine distance).
-- **Semantic Search (`search.py` / `POST /search`)**: Queries ChromaDB for top-`k` relevant chunks globally or restricted to one `doc_id` via metadata filtering.
+- **Persistent ChromaDB Vector Index (`vector_store.py`)**: Sole vector store and semantic retrieval engine; stores deterministic IDs (`{doc_id}:{chunk_index}`), chunk text, 384-D vectors, and metadata (`doc_id`, `chunk_index`, `title`, `start_char`, `end_char`) in one persistent `chunks` collection (`data/chroma`, cosine distance).
+- **Document Deletion (`DELETE /documents/{doc_id}`)**: Uses a durable `pending_delete` flag in SQLite, deletes matching ChromaDB chunks (`collection.delete(where={"doc_id": doc_id})`), verifies none remain, and then removes the SQLite chunks and document record atomically (`204 No Content`, `404`, or `503` on incomplete deletion).
+- **Semantic Search (`search.py` / `POST /search`)**: Queries ChromaDB for top-`k` relevant chunks globally or restricted to one `doc_id` via metadata filtering, excluding deleted and pending-deletion documents.
 - **RAG Question Answering (`rag.py`, `llm.py` / `POST /ask`)**: Retrieves top-`5` chunks, deduplicates redundant overlapping passages, constructs a numbered prompt with grounding and prompt-injection rules, calls local Ollama (`qwen2.5:1.5b`, `temperature=0.0`), validates every inline `[n]` citation (with one bounded retry), and returns verifiable source metadata.
-- **Simple Schema Init & Vector Recovery (`db.py`)**: Creates the `documents` and `chunks` tables cleanly with plain SQL on startup, syncs pending ChromaDB entries (`chroma_indexed = 0`), and automatically rebuilds `data/chroma` from SQLite if deleted.
+- **Cross-Store Recovery (`db.py`)**: Initializes tables cleanly on startup, finishes any durable pending deletions, removes stale ChromaDB entries, and rebuilds missing ChromaDB vectors locally by re-embedding canonical SQLite chunk text (`all-MiniLM-L6-v2`).
 
 ## System Architecture
 
@@ -22,8 +23,8 @@ DocumentAssistant/
 ├── extract.py       # .txt / .md UTF-8 decoding and pypdf multi-page PDF text extraction
 ├── chunking.py      # Deterministic sliding-window character chunker (size=1000, overlap=200)
 ├── embeddings.py    # Lazy-loaded CPU SentenceTransformer (all-MiniLM-L6-v2, 384-D)
-├── db.py            # Authoritative SQLite store (documents, chunks, embeddings, chroma_indexed)
-├── vector_store.py  # Derived persistent ChromaDB collection ('chunks', cosine distance)
+├── db.py            # Canonical SQLite store (documents, chunks, pending_delete, chroma_indexed; no vectors)
+├── vector_store.py  # Persistent ChromaDB vector store ('chunks', cosine, doc_id:chunk_index IDs)
 ├── search.py        # ChromaDB semantic retrieval + optional doc_id filter + cosine math helper
 ├── llm.py           # Local Ollama HTTP client (/api/generate, temperature=0.0, timeouts)
 ├── rag.py           # Numbered grounding prompt, overlap dedup, citation validation, answer()
@@ -122,6 +123,7 @@ In addition, `llm.py` enforces strict local-only safeguards:
 | `GET` | `/documents` | Lists metadata (`doc_id`, `title`, `created_at`) newest-first without full text (`200`) |
 | `GET` | `/documents/{doc_id}` | Returns `doc_id`, `title`, and full `text` (`200` or `404`) |
 | `GET` | `/documents/{doc_id}/chunks` | Returns ordered chunks (`chunk_index`, `text`, `start_char`, `end_char`) (`200` or `404`) |
+| `DELETE` | `/documents/{doc_id}` | Deletes a document from ChromaDB and SQLite with pending-delete recovery (`204`, `404`, or `503`) |
 | `POST` | `/search` | Semantic ChromaDB search across all docs or filtered by optional `doc_id` (`200`, `422`, `503`) |
 | `POST` | `/ask` | Grounded RAG question answering with verifiable source citations (`200`, `422`, `502`, `503`) |
 
@@ -181,7 +183,11 @@ Run the complete Pytest suite (uses isolated SQLite & ChromaDB directories and c
 
 ## Consistency, Limitations, and RAG Failure Modes
 
-- **SQLite / ChromaDB consistency**: SQLite commits documents, chunks, and embeddings first with `chroma_indexed = 0`; successful ChromaDB upsert sets `chroma_indexed = 1`. Outages return `HTTP 503` without deleting SQLite data and recover automatically on startup or next search; deleting `data/chroma` triggers automatic rebuild from SQLite without regenerating embeddings.
+- **SQLite / ChromaDB consistency & deletion recovery**: SQLite and ChromaDB do not share one atomic transaction.
+  - **Ingestion**: SQLite stores canonical document and chunk text (no embeddings) with `chroma_indexed = 0`; ChromaDB stores embeddings with ID `doc_id:chunk_index` and marks `chroma_indexed = 1`. Outages return `HTTP 503` without losing SQLite text. If `data/chroma` is deleted or out of sync, startup/search reconciliation removes stale IDs and re-embeds only missing active chunks locally via `all-MiniLM-L6-v2` (no paid API required).
+  - **Deletion**: `DELETE /documents/{doc_id}` records `pending_delete = 1` in SQLite first (immediately hiding the document from reads, search, and RAG), calls `collection.delete(where={"doc_id": doc_id})`, verifies zero ChromaDB entries remain, and then removes the SQLite chunks and document row (`HTTP 204`). Failures return `HTTP 503` and retain `pending_delete = 1` so retries and restarts finish cleanup without resurrecting deleted data.
+  - **Single-process concurrency limitation**: A process-level `threading.RLock` (`db.storage_lock`) coordinates SQLite/ChromaDB mutations and search checks without being held across `await` boundaries or slow LLM calls (`llm.generate`). An `/ask` request already past retrieval before a deletion begins may finish generating from its prior snapshot; any `/search` or `/ask` started after a successful deletion excludes the deleted document. Process-level locking does **not** coordinate multiple worker processes or distributed deployments.
+- **Legacy ChromaDB IDs**: Existing collections containing legacy non-colon IDs (such as `doc_id_0`) are rejected with `VectorStoreError` rather than silently mixed with `doc_id:chunk_index`.
 - **PDF & model limitations**: Only text-based PDFs are supported (no OCR for scanned/encrypted PDFs). `all-MiniLM-L6-v2` truncates inputs exceeding `256` wordpiece tokens. Cosine similarity ranks candidates but is not a calibrated probability of factual correctness.
 - **Possible RAG failure modes**:
   - **Relevant information not retrieved**: Semantic search misses the best passage due to phrasing mismatch or vocabulary gaps.
