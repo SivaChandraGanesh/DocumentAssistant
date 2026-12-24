@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import sqlite3
 import threading
+import time
 
 from chunking import chunk_text
 import embeddings
@@ -25,11 +26,90 @@ import vector_store
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_PATH = BASE_DIR / "data" / "documents.db"
 DB_PATH_ENV_VAR = "DOCUMENT_ASSISTANT_DB_PATH"
+SQLITE_BUSY_TIMEOUT_MS = 15000
+FILE_LOCK_TIMEOUT_SECONDS = 15.0
 
-# Single-process re-entrant lock coordinating SQLite and ChromaDB mutations
-# (upload/index, recovery sync, search checks, and deletion) without holding
-# locks across await boundaries or slow LLM generation.
-storage_lock = threading.RLock()
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+class _InterProcessRLock:
+    """Re-entrant thread lock backed by a crash-releasing OS file lock.
+
+    Uses ``msvcrt.locking`` on Windows or ``fcntl.flock`` on POSIX so an abrupt
+    process exit releases the lock automatically. Targets local single-host
+    multi-process access (API + worker), not distributed filesystems.
+    """
+
+    def __init__(self) -> None:
+        self._thread_lock = threading.RLock()
+        self._local = threading.local()
+        self._lock_file: object | None = None
+
+    def _acquire_os_lock(self, lock_path: Path) -> object:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+b")
+        try:
+            fh.seek(0)
+            if os.name == "nt":
+                deadline = time.monotonic() + FILE_LOCK_TIMEOUT_SECONDS
+                while True:
+                    try:
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out waiting for storage lock: {lock_path}"
+                            )
+                        time.sleep(0.02)
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            return fh
+        except Exception:
+            fh.close()
+            raise
+
+    def _release_os_lock(self, fh: object) -> None:
+        try:
+            fh.seek(0)  # type: ignore[attr-defined]
+            if os.name == "nt":
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
+        finally:
+            fh.close()  # type: ignore[attr-defined]
+
+    def __enter__(self) -> "_InterProcessRLock":
+        self._thread_lock.acquire()
+        depth = getattr(self._local, "depth", 0)
+        if depth == 0:
+            lock_path = resolve_db_path().resolve().with_suffix(".db.lock")
+            try:
+                self._lock_file = self._acquire_os_lock(lock_path)
+            except Exception:
+                self._thread_lock.release()
+                raise
+        self._local.depth = depth + 1
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        depth = getattr(self._local, "depth", 1) - 1
+        self._local.depth = depth
+        try:
+            if depth == 0 and self._lock_file is not None:
+                fh = self._lock_file
+                self._lock_file = None
+                self._release_os_lock(fh)
+        finally:
+            self._thread_lock.release()
+
+
+# Coordinates SQLite and ChromaDB mutations across threads AND local processes
+# (API + worker) without holding locks across await boundaries or slow LLM calls.
+storage_lock = _InterProcessRLock()
 
 
 EXPECTED_DOCUMENT_COLUMNS: frozenset[str] = frozenset(
@@ -80,10 +160,12 @@ def resolve_db_path(db_path: Path | str | None = None) -> Path:
 
 @contextmanager
 def _get_connection(db_path: Path | str | None = None) -> Iterator[sqlite3.Connection]:
-    """Open a fresh SQLite connection with foreign keys and transaction handling."""
+    """Open a fresh SQLite connection with WAL mode, busy timeout, and foreign keys."""
     resolved_path = resolve_db_path(db_path)
-    conn = sqlite3.connect(resolved_path, timeout=5.0)
+    conn = sqlite3.connect(resolved_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS};")
     conn.execute("PRAGMA foreign_keys = ON;")
     try:
         with conn:

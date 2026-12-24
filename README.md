@@ -108,7 +108,28 @@ In addition, `llm.py` uses one OpenAI-compatible `/v1/chat/completions` chat int
 | `LLM_API_KEY` | *(unset)* | Required only for `openai`; never sent to Ollama |
 | `OLLAMA_NO_CLOUD` | `1` (set on Ollama service) | Disables Ollama cloud features (remote inference & web search) |
 | `DOCUMENT_ASSISTANT_DB_PATH` | `data/documents.db` | Optional SQLite database file override |
-| `DOCUMENT_ASSISTANT_CHROMA_DIR` | `data/chroma` | Optional ChromaDB storage directory override |
+| `DOCUMENT_ASSISTANT_CHROMA_DIR` | `data/chroma` | Optional embedded ChromaDB directory override |
+| `CHROMA_SERVER_URL` | *(unset)* | Optional local Chroma HTTP server URL (e.g., `http://127.0.0.1:8001`) |
+| `REDIS_URL` | `redis://127.0.0.1:6379/0` | Local Redis Streams URL |
+| `REDIS_STREAM_NAME` | `document_jobs` | Redis Stream key for document jobs |
+| `REDIS_CONSUMER_GROUP` | `document_workers` | Redis consumer group name |
+| `REDIS_CONSUMER_NAME` | `worker-1` | Stable single-worker consumer identity |
+
+### Local Redis & Chroma HTTP Services (Foundations for Background Worker)
+
+```powershell
+# Start local Redis (AOF persistence, localhost-only port, 128 MB cap)
+docker compose up -d redis
+
+# Start single Chroma HTTP server owning data/chroma (uses installed chromadb CLI)
+.\.venv\Scripts\chroma.exe run --host 127.0.0.1 --port 8001 --path data/chroma
+
+# Stop local Redis (preserves named volume)
+docker compose stop redis
+```
+
+- **Queue recovery (`queue_store.py`)**: Uses Redis Streams consumer groups with a stable consumer name (`worker-1`) so unacknowledged jobs remain pending and are recovered via `recover_pending_jobs()` (`XREADGROUP ... 0`) without trimming or auto-acknowledging. A per-document dedup key prevents uncontrolled duplicate enqueueing and clears on `ack_job()`. If SQLite commits `status='pending'` and Redis enqueue fails, the future worker sweeps SQLite for active `pending` rows and re-enqueues them safely.
+- **Shared storage**: SQLite runs in WAL mode with a `15s` busy timeout. `db.storage_lock` uses a re-entrant thread lock backed by a crash-releasing OS file lock (`<db_path>.lock`) on a single local host; it is not for distributed filesystems. When running separate API and worker processes, set `CHROMA_SERVER_URL=http://127.0.0.1:8001` instead of sharing embedded `data/chroma`.
 
 7. **Run the Server**:
 

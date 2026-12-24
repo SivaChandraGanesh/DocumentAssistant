@@ -5,3 +5,4 @@ pypdf==7.3.1
 sentence-transformers==6.3.0
 numpy==2.4.6
 chromadb==1.5.9
+redis==8.2.1

@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import threading
+import urllib.parse
 
 import chromadb
 from chromadb.api import ClientAPI
@@ -21,12 +22,49 @@ import embeddings
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CHROMA_DIR = BASE_DIR / "data" / "chroma"
 CHROMA_DIR_ENV_VAR = "DOCUMENT_ASSISTANT_CHROMA_DIR"
+CHROMA_SERVER_URL_ENV_VAR = "CHROMA_SERVER_URL"
+APPROVED_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 COLLECTION_NAME = "chunks"
 DEFAULT_BATCH_SIZE = 100
 
 _store_lock = threading.Lock()
-_client_cache: dict[Path, ClientAPI] = {}
-_collection_cache: dict[Path, Collection] = {}
+_client_cache: dict[tuple[str, str], ClientAPI] = {}
+_collection_cache: dict[tuple[str, str], Collection] = {}
+
+
+def _resolve_server_url() -> str | None:
+    """Return validated local Chroma HTTP server URL if ``CHROMA_SERVER_URL`` is set."""
+    raw = os.environ.get(CHROMA_SERVER_URL_ENV_VAR, "").strip()
+    if not raw:
+        return None
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise VectorStoreError("CHROMA_SERVER_URL must be a valid HTTP or HTTPS URL.")
+    if parsed.username is not None or parsed.password is not None:
+        raise VectorStoreError("CHROMA_SERVER_URL must not contain embedded credentials.")
+    if parsed.path not in {"", "/"} or parsed.params or parsed.query or parsed.fragment:
+        raise VectorStoreError(
+            "CHROMA_SERVER_URL must not include paths, query strings, or fragments."
+        )
+    hostname = (parsed.hostname or "").lower()
+    if hostname not in APPROVED_LOOPBACK_HOSTS:
+        raise VectorStoreError(
+            f"External Chroma host '{hostname or 'unknown'}' is blocked. "
+            "Only local loopback hosts (127.0.0.1, localhost, ::1) are allowed."
+        )
+    return raw.rstrip("/")
+
+
+def _client_key(
+    persist_directory: Path | str | None = None,
+) -> tuple[str, str, Path | None]:
+    """Resolve whether to use HTTP client mode or embedded PersistentClient mode."""
+    if persist_directory is None:
+        server_url = _resolve_server_url()
+        if server_url is not None:
+            return "http", server_url, None
+    resolved_dir = resolve_chroma_dir(persist_directory)
+    return "embedded", str(resolved_dir), resolved_dir
 
 
 class VectorStoreError(Exception):
@@ -89,15 +127,21 @@ def reset_cache() -> None:
 
 
 def get_client(persist_directory: Path | str | None = None) -> ClientAPI:
-    """Return a cached PersistentClient for the resolved storage directory."""
-    resolved_dir = resolve_chroma_dir(persist_directory)
+    """Return a cached Chroma HttpClient (when CHROMA_SERVER_URL is set) or PersistentClient."""
+    mode, target, resolved_dir = _client_key(persist_directory)
+    cache_key = (mode, target)
     with _store_lock:
-        cached = _client_cache.get(resolved_dir)
-        # If the storage folder was deleted externally, discard stale handles.
-        if cached is not None and not resolved_dir.exists():
+        cached = _client_cache.get(cache_key)
+        # If an embedded storage folder was deleted externally, discard stale handles.
+        if (
+            mode == "embedded"
+            and cached is not None
+            and resolved_dir is not None
+            and not resolved_dir.exists()
+        ):
             _stop_client(cached)
-            _client_cache.pop(resolved_dir, None)
-            _collection_cache.pop(resolved_dir, None)
+            _client_cache.pop(cache_key, None)
+            _collection_cache.pop(cache_key, None)
             try:
                 SharedSystemClient.clear_system_cache()
             except Exception:
@@ -106,12 +150,20 @@ def get_client(persist_directory: Path | str | None = None) -> ClientAPI:
 
         if cached is None:
             try:
-                resolved_dir.mkdir(parents=True, exist_ok=True)
-                cached = chromadb.PersistentClient(path=str(resolved_dir))
-                _client_cache[resolved_dir] = cached
+                if mode == "http":
+                    parsed = urllib.parse.urlparse(target)
+                    host = parsed.hostname or "127.0.0.1"
+                    ssl = parsed.scheme == "https"
+                    port = parsed.port or (443 if ssl else 80)
+                    cached = chromadb.HttpClient(host=host, port=port, ssl=ssl)
+                else:
+                    assert resolved_dir is not None
+                    resolved_dir.mkdir(parents=True, exist_ok=True)
+                    cached = chromadb.PersistentClient(path=str(resolved_dir))
+                _client_cache[cache_key] = cached
             except Exception as exc:
                 raise VectorStoreError(
-                    "Failed to initialize persistent ChromaDB client."
+                    "Failed to initialize ChromaDB client."
                 ) from exc
         return cached
 
@@ -150,16 +202,17 @@ def _verify_chunk_id_format(collection: Collection) -> None:
 
 def get_collection(persist_directory: Path | str | None = None) -> Collection:
     """Return the persistent ``chunks`` collection configured for cosine distance."""
-    resolved_dir = resolve_chroma_dir(persist_directory)
+    mode, target, resolved_dir = _client_key(persist_directory)
+    cache_key = (mode, target)
     with _store_lock:
-        cached = _collection_cache.get(resolved_dir)
-        if cached is not None and resolved_dir.exists():
+        cached = _collection_cache.get(cache_key)
+        if cached is not None and (mode == "http" or (resolved_dir is not None and resolved_dir.exists())):
             return cached
 
-    client = get_client(resolved_dir)
+    client = get_client(persist_directory)
     with _store_lock:
-        cached = _collection_cache.get(resolved_dir)
-        if cached is not None and resolved_dir.exists():
+        cached = _collection_cache.get(cache_key)
+        if cached is not None and (mode == "http" or (resolved_dir is not None and resolved_dir.exists())):
             return cached
 
         try:
@@ -195,7 +248,7 @@ def get_collection(persist_directory: Path | str | None = None) -> Collection:
             )
 
         _verify_chunk_id_format(collection)
-        _collection_cache[resolved_dir] = collection
+        _collection_cache[cache_key] = collection
         return collection
 
 

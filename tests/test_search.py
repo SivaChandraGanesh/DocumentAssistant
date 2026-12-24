@@ -187,12 +187,11 @@ def test_search_validation_and_incompatible_collection_model_rejection(
             "valid", doc_id="   ", db_path=test_db, persist_directory=test_chroma
         )
 
-    # Recreate ChromaDB collection with incompatible model metadata.
+    # Create a separate ChromaDB directory with incompatible model metadata
+    # (avoids flaky in-process Windows SQLite file locks during shutil.rmtree).
+    incompat_chroma = test_chroma.parent / "incompatible_chroma"
     vector_store.reset_cache()
-    import shutil
-
-    shutil.rmtree(test_chroma)
-    client = chromadb.PersistentClient(path=str(test_chroma))
+    client = chromadb.PersistentClient(path=str(incompat_chroma))
     client.create_collection(
         name=vector_store.COLLECTION_NAME,
         metadata={
@@ -203,7 +202,7 @@ def test_search_validation_and_incompatible_collection_model_rejection(
         embedding_function=None,
     )
     with pytest.raises(vector_store.VectorStoreError, match="Incompatible collection embedding model"):
-        search.search("some text", db_path=test_db, persist_directory=test_chroma)
+        search.search("some text", db_path=test_db, persist_directory=incompat_chroma)
 
 
 def test_stale_extra_chunk_on_active_doc_and_corrupted_chunk_content(
