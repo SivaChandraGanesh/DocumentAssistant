@@ -20,6 +20,7 @@ import pytest
 
 import db
 import embeddings
+import llm
 from main import app
 import search
 import vector_store
@@ -89,6 +90,7 @@ def isolated_db(
     monkeypatch.setenv(db.DB_PATH_ENV_VAR, str(test_db))
     monkeypatch.setenv(vector_store.CHROMA_DIR_ENV_VAR, str(test_chroma))
     monkeypatch.setattr(embeddings, "embed_texts", _mock_embed_texts)
+    monkeypatch.setattr(llm, "generate", lambda prompt: "Fake summary response.")
     vector_store.reset_cache()
     try:
         yield test_db, test_chroma

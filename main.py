@@ -24,6 +24,7 @@ from extract import PDFExtractionError, UnsupportedFileType, extract_text
 import llm
 import rag
 import search
+import summary
 import vector_store
 
 logger = logging.getLogger(__name__)
@@ -111,7 +112,7 @@ def _persist_and_index_document(
     chunks: list[dict[str, str | int]],
     chunk_vectors: list[list[float]],
 ) -> None:
-    """Persist canonical SQLite rows and index vectors into ChromaDB under storage_lock."""
+    """Persist canonical SQLite rows (pending), index into ChromaDB, and mark processing."""
     with db.storage_lock:
         db.save_document(
             doc_id=doc_id,
@@ -120,25 +121,87 @@ def _persist_and_index_document(
             filename=filename,
             chunks=chunks,
         )
-        if not chunks:
-            return
+        if chunks:
+            records = [
+                {
+                    "doc_id": doc_id,
+                    "chunk_index": chunk["chunk_index"],
+                    "title": title,
+                    "text": chunk["text"],
+                    "start_char": chunk["start_char"],
+                    "end_char": chunk["end_char"],
+                    "embedding": vector,
+                }
+                for chunk, vector in zip(chunks, chunk_vectors)
+            ]
+            try:
+                vector_store.upsert_chunks(records)
+            except vector_store.VectorStoreError:
+                db.fail_document_processing(
+                    doc_id,
+                    "Vector indexing failed and is pending recovery.",
+                )
+                raise
+            db.mark_chunks_indexed(
+                [(doc_id, int(chunk["chunk_index"])) for chunk in chunks]
+            )
 
-        records = [
-            {
-                "doc_id": doc_id,
-                "chunk_index": chunk["chunk_index"],
-                "title": title,
-                "text": chunk["text"],
-                "start_char": chunk["start_char"],
-                "end_char": chunk["end_char"],
-                "embedding": vector,
-            }
-            for chunk, vector in zip(chunks, chunk_vectors)
-        ]
-        vector_store.upsert_chunks(records)
-        db.mark_chunks_indexed(
-            [(doc_id, int(chunk["chunk_index"])) for chunk in chunks]
-        )
+        outcome, _ = db.claim_document_for_processing(doc_id)
+        if outcome != "claimed":
+            logger.warning(
+                "Document %s could not transition to processing (outcome=%s).",
+                doc_id,
+                outcome,
+            )
+
+
+def _summarize_claimed_document(doc_id: str, text: str) -> tuple[str, str | None, bool, str | None, int | None]:
+    """Generate a local summary outside storage_lock and persist only if still active.
+
+    Returns ``(status, summary_text, is_partial, error_message, http_error_code)``.
+    ``http_error_code`` is ``None`` on success.
+    """
+    try:
+        summary_text, is_partial = summary.generate_summary(text)
+    except summary.SummaryError as exc:
+        err_msg = str(exc)
+        db.fail_document_processing(doc_id, err_msg)
+        return "failed", None, False, err_msg, status.HTTP_400_BAD_REQUEST
+    except llm.LLMUnavailableError as exc:
+        err_msg = str(exc)
+        db.fail_document_processing(doc_id, err_msg)
+        return "failed", None, False, err_msg, status.HTTP_503_SERVICE_UNAVAILABLE
+    except llm.LLMError as exc:
+        err_msg = str(exc)
+        db.fail_document_processing(doc_id, err_msg)
+        return "failed", None, False, err_msg, status.HTTP_502_BAD_GATEWAY
+    except Exception:
+        logger.exception("Unexpected error during document summarization.")
+        err_msg = "Summary generation failed due to an unexpected internal error."
+        db.fail_document_processing(doc_id, err_msg)
+        return "failed", None, False, err_msg, status.HTTP_500_INTERNAL_SERVER_ERROR
+
+    persisted = db.complete_document_processing(
+        doc_id=doc_id,
+        summary_text=summary_text,
+        summary_is_partial=is_partial,
+    )
+    if not persisted:
+        return "deleted", None, False, None, status.HTTP_404_NOT_FOUND
+    return "done", summary_text, is_partial, None, None
+
+
+def _document_summary_response(document: dict[str, object]) -> dict[str, object]:
+    """Build standard document status & summary payload without full text."""
+    return {
+        "doc_id": str(document["doc_id"]),
+        "title": str(document["title"]),
+        "created_at": str(document["created_at"]),
+        "status": str(document["status"]),
+        "summary": document["summary"],
+        "summary_is_partial": bool(document["summary_is_partial"]),
+        "processing_error": document["processing_error"],
+    }
 
 
 @app.get("/health")
@@ -148,8 +211,8 @@ def health_check() -> dict[str, str]:
 
 
 @app.post("/documents", status_code=status.HTTP_201_CREATED)
-def create_document(document: DocumentIn) -> dict[str, str]:
-    """Persist a JSON document in SQLite and index its vectors in ChromaDB."""
+def create_document(document: DocumentIn) -> dict[str, object]:
+    """Persist a JSON document, index its vectors, and attempt local summarization."""
     doc_id = uuid4().hex
     chunks = chunk_text(document.text)
     try:
@@ -179,11 +242,27 @@ def create_document(document: DocumentIn) -> dict[str, str]:
             detail="Document saved to SQLite, but vector indexing failed and is pending recovery.",
         ) from exc
 
-    return {"doc_id": doc_id}
+    proc_status, summary_text, is_partial, proc_error, _ = _summarize_claimed_document(
+        doc_id=doc_id,
+        text=document.text,
+    )
+    if proc_status == "deleted":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document with ID '{doc_id}' was deleted during processing.",
+        )
+
+    return {
+        "doc_id": doc_id,
+        "status": proc_status,
+        "summary": summary_text,
+        "summary_is_partial": is_partial,
+        "processing_error": proc_error,
+    }
 
 
 @app.post("/documents/upload", status_code=status.HTTP_201_CREATED)
-async def upload_document(file: UploadFile = File(...)) -> dict[str, str | int]:
+async def upload_document(file: UploadFile = File(...)) -> dict[str, object]:
     """Validate, extract text, chunk, embed, store, and index an uploaded file."""
     safe_filename = Path(file.filename or "").name
     if not safe_filename:
@@ -263,21 +342,36 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, str | int]:
             detail="Document saved to SQLite, but vector indexing failed and is pending recovery.",
         ) from exc
 
+    proc_status, summary_text, is_partial, proc_error, _ = await run_in_threadpool(
+        _summarize_claimed_document,
+        doc_id,
+        text,
+    )
+    if proc_status == "deleted":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document with ID '{doc_id}' was deleted during processing.",
+        )
+
     return {
         "doc_id": doc_id,
         "character_count": len(text),
+        "status": proc_status,
+        "summary": summary_text,
+        "summary_is_partial": is_partial,
+        "processing_error": proc_error,
     }
 
 
 @app.get("/documents")
-def list_all_documents() -> list[dict[str, str]]:
-    """Return document metadata (doc_id, title, created_at) without full text."""
+def list_all_documents() -> list[dict[str, object]]:
+    """Return metadata, processing status, and summary for active documents (no full text)."""
     return db.list_documents()
 
 
 @app.get("/documents/{doc_id}")
-def get_document(doc_id: str) -> dict[str, str]:
-    """Retrieve a stored document by ID or raise 404 if it does not exist."""
+def get_document(doc_id: str) -> dict[str, object]:
+    """Retrieve a stored document, its status, and its summary by ID."""
     document = db.get_document(doc_id)
     if document is None:
         raise HTTPException(
@@ -288,7 +382,76 @@ def get_document(doc_id: str) -> dict[str, str]:
         "doc_id": str(document["doc_id"]),
         "title": str(document["title"]),
         "text": str(document["text"]),
+        "created_at": str(document["created_at"]),
+        "status": str(document["status"]),
+        "summary": document["summary"],
+        "summary_is_partial": bool(document["summary_is_partial"]),
+        "processing_error": document["processing_error"],
     }
+
+
+@app.post("/documents/{doc_id}/process")
+def process_document(doc_id: str) -> dict[str, object]:
+    """Retry vector indexing (if needed) and local AI summary generation."""
+    outcome, document = db.claim_document_for_processing(doc_id)
+    if outcome == "not_found":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document with ID '{doc_id}' was not found.",
+        )
+    if outcome == "pending_delete":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Document is pending deletion and cannot be processed.",
+        )
+    if outcome == "in_progress":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Document processing is already in progress.",
+        )
+    if outcome == "already_done" and document is not None:
+        return _document_summary_response(document)
+
+    assert document is not None
+
+    # Only run vector sync if SQLite/ChromaDB counts or pending flags indicate missing vectors.
+    try:
+        with db.storage_lock:
+            pending_index = db.count_pending_vector_index()
+            active_doc_chunks = db.count_active_chunks(doc_id=doc_id)
+            indexed_doc_chunks = vector_store.get_indexed_count(doc_id=doc_id)
+            if pending_index > 0 or active_doc_chunks != indexed_doc_chunks:
+                db.sync_vector_index()
+    except (embeddings.EmbeddingError, vector_store.VectorStoreError, db.DeletionError) as exc:
+        err_msg = str(exc)
+        db.fail_document_processing(doc_id, err_msg)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=err_msg,
+        ) from exc
+
+    proc_status, _, _, proc_error, error_code = _summarize_claimed_document(
+        doc_id=doc_id,
+        text=str(document["text"]),
+    )
+    if proc_status == "deleted":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document with ID '{doc_id}' was deleted during processing.",
+        )
+    if error_code is not None:
+        raise HTTPException(
+            status_code=error_code,
+            detail=proc_error or "Document processing failed.",
+        )
+
+    updated = db.get_document(doc_id)
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document with ID '{doc_id}' was not found.",
+        )
+    return _document_summary_response(updated)
 
 
 @app.get("/documents/{doc_id}/chunks")

@@ -33,10 +33,28 @@ storage_lock = threading.RLock()
 
 
 EXPECTED_DOCUMENT_COLUMNS: frozenset[str] = frozenset(
-    {"id", "title", "filename", "text", "created_at", "pending_delete"}
+    {
+        "id",
+        "title",
+        "filename",
+        "text",
+        "created_at",
+        "pending_delete",
+        "status",
+        "summary",
+        "summary_is_partial",
+        "processing_error",
+    }
 )
 EXPECTED_CHUNK_COLUMNS: frozenset[str] = frozenset(
     {"doc_id", "chunk_index", "text", "start_char", "end_char", "chroma_indexed"}
+)
+VALID_PROCESSING_STATUSES: frozenset[str] = frozenset(
+    {"pending", "processing", "done", "failed"}
+)
+INTERRUPTED_PROCESSING_ERROR = (
+    "Processing was interrupted before completion. "
+    "Retry via POST /documents/{doc_id}/process."
 )
 
 
@@ -444,7 +462,7 @@ def init_db(
     persist_directory: Path | str | None = None,
     sync_vectors: bool = True,
 ) -> None:
-    """Initialize SQLite tables (if missing) and reconcile ChromaDB state."""
+    """Initialize SQLite tables (if missing), recover interrupted status, and sync ChromaDB."""
     resolved_path = resolve_db_path(db_path)
     resolved_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -458,7 +476,12 @@ def init_db(
                     filename TEXT,
                     text TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    pending_delete INTEGER NOT NULL DEFAULT 0
+                    pending_delete INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'processing', 'done', 'failed')),
+                    summary TEXT,
+                    summary_is_partial INTEGER NOT NULL DEFAULT 0,
+                    processing_error TEXT
                 )
                 """
             )
@@ -494,11 +517,146 @@ def init_db(
                     "before recreating or migrating the database."
                 )
 
+            # Mark any interrupted in-progress documents as failed so they can be retried cleanly.
+            conn.execute(
+                """
+                UPDATE documents
+                SET status = 'failed',
+                    processing_error = ?
+                WHERE pending_delete = 0
+                  AND status = 'processing'
+                """,
+                (INTERRUPTED_PROCESSING_ERROR,),
+            )
+
         if sync_vectors:
             sync_vector_index(
                 db_path=resolved_path,
                 persist_directory=persist_directory,
             )
+
+
+def _validate_processing_status(status: str) -> str:
+    """Validate that a processing status matches the approved lifecycle set."""
+    if status not in VALID_PROCESSING_STATUSES:
+        raise ValueError(
+            f"Invalid processing status '{status}'. Expected one of {sorted(VALID_PROCESSING_STATUSES)}."
+        )
+    return status
+
+
+def claim_document_for_processing(
+    doc_id: str,
+    db_path: Path | str | None = None,
+) -> tuple[str, dict[str, object] | None]:
+    """Atomically transition a pending/failed document into ``processing``.
+
+    Returns ``(outcome, document)`` where ``outcome`` is one of:
+    ``'not_found'``, ``'pending_delete'``, ``'already_done'``,
+    ``'in_progress'``, or ``'claimed'``.
+    """
+    with storage_lock:
+        with _get_connection(db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    id, title, filename, text, created_at, pending_delete,
+                    status, summary, summary_is_partial, processing_error
+                FROM documents
+                WHERE id = ?
+                """,
+                (doc_id,),
+            ).fetchone()
+            if row is None:
+                return "not_found", None
+            if int(row["pending_delete"]) == 1:
+                return "pending_delete", None
+
+            current_status = _validate_processing_status(str(row["status"]))
+            doc_dict = _row_to_document(row)
+            if current_status == "done":
+                return "already_done", doc_dict
+            if current_status == "processing":
+                return "in_progress", doc_dict
+
+            conn.execute(
+                """
+                UPDATE documents
+                SET status = 'processing',
+                    processing_error = NULL
+                WHERE id = ?
+                  AND pending_delete = 0
+                  AND status IN ('pending', 'failed')
+                """,
+                (doc_id,),
+            )
+            doc_dict["status"] = "processing"
+            doc_dict["processing_error"] = None
+            return "claimed", doc_dict
+
+
+def complete_document_processing(
+    doc_id: str,
+    summary_text: str,
+    summary_is_partial: bool,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Persist ``done`` status and summary only if document is still active and processing."""
+    with storage_lock:
+        with _get_connection(db_path) as conn:
+            cursor = conn.execute(
+                """
+                UPDATE documents
+                SET status = 'done',
+                    summary = ?,
+                    summary_is_partial = ?,
+                    processing_error = NULL
+                WHERE id = ?
+                  AND pending_delete = 0
+                  AND status = 'processing'
+                """,
+                (summary_text, int(summary_is_partial), doc_id),
+            )
+            return cursor.rowcount == 1
+
+
+def fail_document_processing(
+    doc_id: str,
+    error_message: str,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Persist ``failed`` status and safe error only if document is still active and processing."""
+    with storage_lock:
+        with _get_connection(db_path) as conn:
+            cursor = conn.execute(
+                """
+                UPDATE documents
+                SET status = 'failed',
+                    summary = NULL,
+                    summary_is_partial = 0,
+                    processing_error = ?
+                WHERE id = ?
+                  AND pending_delete = 0
+                  AND status IN ('pending', 'processing')
+                """,
+                (error_message, doc_id),
+            )
+            return cursor.rowcount == 1
+
+
+def _row_to_document(row: sqlite3.Row) -> dict[str, object]:
+    """Convert a SQLite documents row into a clean dictionary."""
+    return {
+        "doc_id": str(row["id"]),
+        "title": str(row["title"]),
+        "filename": row["filename"],
+        "text": str(row["text"]),
+        "created_at": str(row["created_at"]),
+        "status": _validate_processing_status(str(row["status"])),
+        "summary": row["summary"],
+        "summary_is_partial": bool(row["summary_is_partial"]),
+        "processing_error": row["processing_error"],
+    }
 
 
 def save_document(
@@ -509,8 +667,8 @@ def save_document(
     created_at: str | None = None,
     db_path: Path | str | None = None,
     chunks: Sequence[Mapping[str, object]] | None = None,
-) -> dict[str, str | None]:
-    """Insert a document and its canonical chunks atomically (no embeddings)."""
+) -> dict[str, object]:
+    """Insert a document (status='pending') and its canonical chunks atomically."""
     timestamp = created_at or _utc_now_iso()
     chunks_to_save = chunk_text(text) if chunks is None else chunks
 
@@ -518,8 +676,11 @@ def save_document(
         with _get_connection(db_path) as conn:
             conn.execute(
                 """
-                INSERT INTO documents (id, title, filename, text, created_at, pending_delete)
-                VALUES (?, ?, ?, ?, ?, 0)
+                INSERT INTO documents (
+                    id, title, filename, text, created_at, pending_delete,
+                    status, summary, summary_is_partial, processing_error
+                )
+                VALUES (?, ?, ?, ?, ?, 0, 'pending', NULL, 0, NULL)
                 """,
                 (doc_id, title, filename, text, timestamp),
             )
@@ -548,18 +709,24 @@ def save_document(
         "title": title,
         "filename": filename,
         "created_at": timestamp,
+        "status": "pending",
+        "summary": None,
+        "summary_is_partial": False,
+        "processing_error": None,
     }
 
 
 def get_document(
     doc_id: str,
     db_path: Path | str | None = None,
-) -> dict[str, str | None] | None:
+) -> dict[str, object] | None:
     """Retrieve an active document by ID, or return None if missing or pending delete."""
     with _get_connection(db_path) as conn:
         row = conn.execute(
             """
-            SELECT id, title, filename, text, created_at
+            SELECT
+                id, title, filename, text, created_at,
+                status, summary, summary_is_partial, processing_error
             FROM documents
             WHERE id = ?
               AND pending_delete = 0
@@ -570,21 +737,17 @@ def get_document(
     if row is None:
         return None
 
-    return {
-        "doc_id": row["id"],
-        "title": row["title"],
-        "filename": row["filename"],
-        "text": row["text"],
-        "created_at": row["created_at"],
-    }
+    return _row_to_document(row)
 
 
-def list_documents(db_path: Path | str | None = None) -> list[dict[str, str]]:
-    """Return metadata for active documents ordered newest-first without full text."""
+def list_documents(db_path: Path | str | None = None) -> list[dict[str, object]]:
+    """Return metadata, status, and summary for active documents newest-first (no full text)."""
     with _get_connection(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT id, title, created_at
+            SELECT
+                id, title, created_at,
+                status, summary, summary_is_partial, processing_error
             FROM documents
             WHERE pending_delete = 0
             ORDER BY created_at DESC, rowid DESC
@@ -593,9 +756,13 @@ def list_documents(db_path: Path | str | None = None) -> list[dict[str, str]]:
 
     return [
         {
-            "doc_id": row["id"],
-            "title": row["title"],
-            "created_at": row["created_at"],
+            "doc_id": str(row["id"]),
+            "title": str(row["title"]),
+            "created_at": str(row["created_at"]),
+            "status": _validate_processing_status(str(row["status"])),
+            "summary": row["summary"],
+            "summary_is_partial": bool(row["summary_is_partial"]),
+            "processing_error": row["processing_error"],
         }
         for row in rows
     ]
