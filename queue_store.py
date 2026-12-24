@@ -8,8 +8,11 @@ Atomicity and dedup semantics:
 - ``enqueue_document`` executes a single Lua script that checks the dedup key,
   appends ``doc_id`` to the stream (without trimming), and records the exact
   stream ``message_id`` in the dedup key with no TTL so live jobs never expire.
-- ``ack_job`` executes a single Lua script that calls ``XACK`` and removes the
-  dedup marker only when its stored value matches the acknowledged ``message_id``.
+- ``ack_job`` executes a single Lua script that calls ``XACK``, deletes only
+  that exact acknowledged stream entry with ``XDEL`` (appropriate for this
+  single-consumer-group design; never uses ``MAXLEN`` trimming or touches
+  unacknowledged messages), and removes the dedup marker only when its stored
+  value matches the acknowledged ``message_id``.
 - Duplicate delivery is handled safely at the worker/SQLite layer rather than
   claiming exactly-once execution.
 - If SQLite commits ``status = 'pending'`` and enqueueing fails while Redis is
@@ -39,6 +42,9 @@ return msg_id
 
 _ACK_LUA = """
 local acked = redis.call('XACK', KEYS[2], ARGV[1], ARGV[2])
+if acked > 0 then
+    redis.call('XDEL', KEYS[2], ARGV[2])
+end
 local existing = redis.call('GET', KEYS[1])
 if existing and existing == ARGV[2] then
     redis.call('DEL', KEYS[1])
@@ -211,7 +217,7 @@ def ack_job(
     stream: str | None = None,
     group: str | None = None,
 ) -> int:
-    """Acknowledge a terminal job and clear its dedup marker only if IDs match."""
+    """Acknowledge a terminal job, remove that exact stream entry, and clear matching dedup."""
     if not isinstance(message_id, str) or not message_id.strip():
         raise ValueError("message_id must not be empty or whitespace.")
 
@@ -222,6 +228,9 @@ def ack_job(
         if doc_id:
             dedup = _dedup_key(s, doc_id)
             return int(r.eval(_ACK_LUA, 2, dedup, s, g, message_id))
-        return int(r.xack(s, g, message_id))
+        acked = int(r.xack(s, g, message_id))
+        if acked > 0:
+            r.xdel(s, message_id)
+        return acked
     except redis.RedisError as exc:
         raise QueueError("Failed to acknowledge job in Redis queue.") from exc

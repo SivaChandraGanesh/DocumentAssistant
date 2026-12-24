@@ -39,13 +39,15 @@ def test_queue_atomic_enqueue_dedup_no_ttl_recovery_and_matching_ack() -> None:
     # Still blocked from duplicate enqueue until matching ack clears dedup marker.
     assert queue_store.enqueue_document("doc-1", client=fake, stream="s", group="g") is None
 
-    # Acknowledging a mismatched stale message ID must NOT clear the active dedup marker.
+    # Acknowledging a mismatched stale message ID must NOT clear the active dedup marker or entry.
     assert queue_store.ack_job("999-0", doc_id="doc-1", client=fake, stream="s", group="g") == 0
     assert fake.kv["s:queued:doc-1"] == msg_id
+    assert len(fake.streams["s"]) == 1
 
-    # Acknowledge with matching message ID clears pending entry and dedup marker.
+    # Acknowledge with matching message ID clears pending entry, XDELs stream entry, and clears dedup.
     assert queue_store.ack_job(msg_id, doc_id="doc-1", client=fake, stream="s", group="g") == 1
     assert "s:queued:doc-1" not in fake.kv
+    assert fake.streams["s"] == []
     assert queue_store.recover_pending_jobs(client=fake, stream="s", group="g", consumer="w1") == []
 
     # Subsequent retry can now enqueue a fresh entry with a new message ID.

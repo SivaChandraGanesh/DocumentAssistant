@@ -20,7 +20,7 @@ class FakeRedisStream:
         self.ttls: dict[str, int | None] = {}
         self.streams: dict[str, list[tuple[str, dict[str, str]]]] = {}
         self.groups: set[tuple[str, str]] = set()
-        self.last_delivered: dict[tuple[str, str], int] = {}
+        self.delivered_ids: dict[tuple[str, str], set[str]] = {}
         self.pending: dict[tuple[str, str], list[tuple[str, dict[str, str], str]]] = {}
         self._seq = 0
 
@@ -35,7 +35,7 @@ class FakeRedisStream:
         if mkstream:
             self.streams.setdefault(stream, [])
         self.groups.add((stream, group))
-        self.last_delivered[(stream, group)] = 0
+        self.delivered_ids[(stream, group)] = set()
         self.pending[(stream, group)] = []
 
     def xadd(self, stream: str, fields: dict[str, str]) -> str:
@@ -58,6 +58,8 @@ class FakeRedisStream:
         if script == queue_store._ACK_LUA and numkeys == 2:
             dedup_key, stream_key, group, message_id = keys_and_args
             acked = self.xack(stream_key, group, message_id)
+            if acked > 0:
+                self.xdel(stream_key, message_id)
             if self.kv.get(dedup_key) == message_id:
                 self.kv.pop(dedup_key, None)
                 self.ttls.pop(dedup_key, None)
@@ -82,10 +84,12 @@ class FakeRedisStream:
                 if owner == consumer
             ][:count]
             return [(stream, items)] if items else []
-        idx = self.last_delivered[key]
-        entries = self.streams.get(stream, [])[idx : idx + count]
-        self.last_delivered[key] = idx + len(entries)
+        delivered = self.delivered_ids[key]
+        entries = [
+            item for item in self.streams.get(stream, []) if item[0] not in delivered
+        ][:count]
         for mid, fields in entries:
+            delivered.add(mid)
             self.pending[key].append((mid, fields, consumer))
         return [(stream, entries)] if entries else []
 
@@ -96,6 +100,12 @@ class FakeRedisStream:
             item for item in self.pending[key] if item[0] != message_id
         ]
         return before - len(self.pending[key])
+
+    def xdel(self, stream: str, message_id: str) -> int:
+        entries = self.streams.get(stream, [])
+        before = len(entries)
+        self.streams[stream] = [item for item in entries if item[0] != message_id]
+        return before - len(self.streams[stream])
 
 
 def drain_queue(
