@@ -154,12 +154,20 @@ def _validate_response(
     answer_text: str,
     chunks: Sequence[Mapping[str, object]],
 ) -> tuple[bool, str, list[dict[str, str | int]]]:
-    """Validate grounding/citations and return (is_valid, text, source_list)."""
-    if _is_abstention(answer_text):
-        return True, answer_text, []
+    """Validate structural grounding/citations and return (is_valid, text, source_list).
 
+    Checks that cited bracket numbers exist in the retrieved chunk range; does
+    not verify clause-level factual entailment by the generative model.
+    """
     cited_numbers = _extract_citation_numbers(answer_text)
     valid_range = range(1, len(chunks) + 1)
+
+    if _is_abstention(answer_text):
+        # Reject hallucinated/out-of-range citation numbers even inside abstentions.
+        if any(num not in valid_range for num in cited_numbers):
+            return False, answer_text, []
+        return True, answer_text, []
+
     if cited_numbers and all(num in valid_range for num in cited_numbers):
         return True, answer_text, _build_sources(cited_numbers, chunks)
 

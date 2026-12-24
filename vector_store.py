@@ -116,21 +116,36 @@ def get_client(persist_directory: Path | str | None = None) -> ClientAPI:
         return cached
 
 
+def parse_chunk_id(chunk_id: str) -> tuple[str, int]:
+    """Parse and validate a canonical ``doc_id:chunk_index`` ChromaDB chunk ID."""
+    if not isinstance(chunk_id, str) or ":" not in chunk_id:
+        raise VectorStoreError(
+            "Incompatible legacy or malformed ChromaDB chunk ID detected "
+            "(expected 'doc_id:chunk_index'). Back up and rebuild data/chroma."
+        )
+    doc_id, index_str = chunk_id.rsplit(":", 1)
+    if (
+        not doc_id.strip()
+        or not index_str
+        or not index_str.isascii()
+        or not index_str.isdigit()
+    ):
+        raise VectorStoreError(
+            "Malformed ChromaDB chunk ID detected "
+            "(expected 'doc_id:chunk_index' with a non-negative integer index)."
+        )
+    return doc_id, int(index_str)
+
+
 def _verify_chunk_id_format(collection: Collection) -> None:
-    """Reject collections containing legacy non-colon chunk IDs (e.g. doc_id_0)."""
+    """Reject collections containing legacy or malformed chunk IDs."""
     try:
         existing = collection.get(include=[])
     except Exception as exc:
         raise VectorStoreError("Failed to inspect existing ChromaDB chunk IDs.") from exc
 
-    legacy_ids = [
-        chunk_id for chunk_id in (existing.get("ids") or []) if ":" not in chunk_id
-    ]
-    if legacy_ids:
-        raise VectorStoreError(
-            "Incompatible legacy ChromaDB chunk ID format detected "
-            "(expected 'doc_id:chunk_index'). Back up and rebuild data/chroma."
-        )
+    for chunk_id in existing.get("ids") or []:
+        parse_chunk_id(chunk_id)
 
 
 def get_collection(persist_directory: Path | str | None = None) -> Collection:
@@ -336,24 +351,74 @@ def query_chunks(
     except Exception as exc:
         raise VectorStoreError("Failed to query ChromaDB vector index.") from exc
 
+    ids_list = (raw.get("ids") or [[]])[0]
     documents_list = (raw.get("documents") or [[]])[0]
     metadatas_list = (raw.get("metadatas") or [[]])[0]
     distances_list = (raw.get("distances") or [[]])[0]
 
+    if not (
+        len(ids_list) == len(documents_list) == len(metadatas_list) == len(distances_list)
+    ):
+        raise VectorStoreError(
+            "Malformed ChromaDB query response: mismatched result array lengths."
+        )
+
     results: list[dict[str, str | int | float]] = []
-    for text, meta, distance in zip(documents_list, metadatas_list, distances_list):
-        if meta is None:
-            continue
+    required_keys = ("doc_id", "chunk_index", "title", "start_char", "end_char")
+    for chunk_id, text, meta, distance in zip(
+        ids_list, documents_list, metadatas_list, distances_list
+    ):
+        parsed_doc_id, parsed_chunk_index = parse_chunk_id(chunk_id)
+        if not isinstance(meta, Mapping) or not all(key in meta for key in required_keys):
+            raise VectorStoreError(
+                "Malformed ChromaDB chunk metadata: missing required fields."
+            )
+        if not isinstance(text, str):
+            raise VectorStoreError("Malformed ChromaDB chunk document text.")
+
+        meta_doc_id = meta["doc_id"]
+        meta_chunk_index = meta["chunk_index"]
+        meta_title = meta["title"]
+        meta_start_char = meta["start_char"]
+        meta_end_char = meta["end_char"]
+
+        if (
+            not isinstance(meta_doc_id, str)
+            or isinstance(meta_chunk_index, bool)
+            or not isinstance(meta_chunk_index, int)
+            or not isinstance(meta_title, str)
+            or isinstance(meta_start_char, bool)
+            or not isinstance(meta_start_char, int)
+            or isinstance(meta_end_char, bool)
+            or not isinstance(meta_end_char, int)
+            or meta_start_char < 0
+            or meta_end_char < meta_start_char
+        ):
+            raise VectorStoreError(
+                "Malformed ChromaDB chunk metadata: invalid field types or offsets."
+            )
+        if meta_doc_id != parsed_doc_id or meta_chunk_index != parsed_chunk_index:
+            raise VectorStoreError(
+                "Mismatched ChromaDB chunk ID and metadata detected."
+            )
+
+        distance_value = float(distance)
+        if not math.isfinite(distance_value):
+            raise VectorStoreError(
+                "Non-finite distance returned from ChromaDB query."
+            )
+
         # Chroma cosine distance = 1 - cosine_similarity.
-        similarity = max(-1.0, min(1.0, 1.0 - float(distance)))
+        similarity = max(-1.0, min(1.0, 1.0 - distance_value))
         results.append(
             {
-                "doc_id": str(meta["doc_id"]),
-                "title": str(meta["title"]),
-                "chunk_index": int(meta["chunk_index"]),  # type: ignore[arg-type]
-                "text": str(text),
-                "start_char": int(meta["start_char"]),  # type: ignore[arg-type]
-                "end_char": int(meta["end_char"]),  # type: ignore[arg-type]
+                "chunk_id": chunk_id,
+                "doc_id": meta_doc_id,
+                "title": meta_title,
+                "chunk_index": meta_chunk_index,
+                "text": text,
+                "start_char": meta_start_char,
+                "end_char": meta_end_char,
                 "score": similarity,
             }
         )

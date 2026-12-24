@@ -32,8 +32,20 @@ DB_PATH_ENV_VAR = "DOCUMENT_ASSISTANT_DB_PATH"
 storage_lock = threading.RLock()
 
 
+EXPECTED_DOCUMENT_COLUMNS: frozenset[str] = frozenset(
+    {"id", "title", "filename", "text", "created_at", "pending_delete"}
+)
+EXPECTED_CHUNK_COLUMNS: frozenset[str] = frozenset(
+    {"doc_id", "chunk_index", "text", "start_char", "end_char", "chroma_indexed"}
+)
+
+
 class DeletionError(Exception):
     """Raised when SQLite deletion finalization fails after ChromaDB removal."""
+
+
+class SchemaCompatibilityError(Exception):
+    """Raised when an existing SQLite database uses an incompatible legacy schema."""
 
 
 def resolve_db_path(db_path: Path | str | None = None) -> Path:
@@ -255,6 +267,51 @@ def get_active_doc_ids(
     return {str(row["id"]) for row in rows}
 
 
+def get_canonical_chunks_map(
+    keys: Sequence[tuple[str, int]],
+    db_path: Path | str | None = None,
+) -> dict[tuple[str, int], dict[str, str | int]]:
+    """Fetch canonical active SQLite chunks for a bounded list of ``(doc_id, chunk_index)``."""
+    unique_keys = list(dict.fromkeys(keys))
+    if not unique_keys:
+        return {}
+
+    clauses = " OR ".join("(c.doc_id = ? AND c.chunk_index = ?)" for _ in unique_keys)
+    params: list[str | int] = []
+    for doc_id, chunk_index in unique_keys:
+        params.extend((doc_id, chunk_index))
+
+    with _get_connection(db_path) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT
+                c.doc_id,
+                c.chunk_index,
+                d.title,
+                c.text,
+                c.start_char,
+                c.end_char
+            FROM chunks AS c
+            INNER JOIN documents AS d ON d.id = c.doc_id
+            WHERE d.pending_delete = 0
+              AND ({clauses})
+            """,
+            params,
+        ).fetchall()
+
+    return {
+        (str(row["doc_id"]), int(row["chunk_index"])): {
+            "doc_id": str(row["doc_id"]),
+            "chunk_index": int(row["chunk_index"]),
+            "title": str(row["title"]),
+            "text": str(row["text"]),
+            "start_char": int(row["start_char"]),
+            "end_char": int(row["end_char"]),
+        }
+        for row in rows
+    }
+
+
 def is_document_active(
     doc_id: str,
     db_path: Path | str | None = None,
@@ -419,6 +476,23 @@ def init_db(
                 )
                 """
             )
+
+            doc_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(documents)").fetchall()
+            }
+            chunk_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(chunks)").fetchall()
+            }
+            if doc_cols != EXPECTED_DOCUMENT_COLUMNS or chunk_cols != EXPECTED_CHUNK_COLUMNS:
+                raise SchemaCompatibilityError(
+                    "Incompatible SQLite schema detected. "
+                    f"documents columns={sorted(doc_cols)} (expected {sorted(EXPECTED_DOCUMENT_COLUMNS)}); "
+                    f"chunks columns={sorted(chunk_cols)} (expected {sorted(EXPECTED_CHUNK_COLUMNS)}). "
+                    "Existing data was not modified; back up data/documents.db and data/chroma "
+                    "before recreating or migrating the database."
+                )
 
         if sync_vectors:
             sync_vector_index(

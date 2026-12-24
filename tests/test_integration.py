@@ -526,3 +526,48 @@ def test_search_unexpected_error_is_logged_without_leaking_details(
     assert error_records[0].exc_info is not None
     assert "internal secret db detail" in caplog.text
     assert "private user query" not in caplog.text
+
+
+def test_incompatible_legacy_sqlite_schema_fails_safely_without_data_loss(
+    isolated_db: tuple[Path, Path],
+) -> None:
+    test_db, _ = isolated_db
+    with closing(sqlite3.connect(test_db)) as conn:
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE documents (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    filename TEXT,
+                    text TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE chunks (
+                    doc_id TEXT NOT NULL,
+                    chunk_index INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    start_char INTEGER NOT NULL,
+                    end_char INTEGER NOT NULL,
+                    embedding TEXT,
+                    embedding_model TEXT,
+                    PRIMARY KEY (doc_id, chunk_index)
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO documents VALUES (?, ?, ?, ?, ?)",
+                ("old-1", "Old Doc", None, "Keep legacy text intact.", "2026-12-08T00:00:00+00:00"),
+            )
+
+    with pytest.raises(db.SchemaCompatibilityError, match="Existing data was not modified"):
+        db.init_db()
+
+    # Confirm the legacy record was never altered or deleted.
+    with closing(sqlite3.connect(test_db)) as conn:
+        row = conn.execute("SELECT id, text FROM documents WHERE id = 'old-1'").fetchone()
+    assert row == ("old-1", "Keep legacy text intact.")

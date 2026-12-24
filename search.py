@@ -89,16 +89,42 @@ def _ensure_index_ready(
     return active_count > 0
 
 
-def _results_have_stale_docs(
+def _check_canonical_consistency(
     results: Sequence[dict[str, str | int | float]],
     db_path: Path | str | None = None,
-) -> bool:
-    """Return True if any ChromaDB result belongs to a missing or pending-delete doc."""
+) -> tuple[bool, bool]:
+    """Validate retrieved Chroma chunks against canonical active SQLite rows.
+
+    Returns ``(has_missing_or_stale_key, has_content_mismatch)`` using a single
+    bounded SQLite query for at most ``len(results)`` rows.
+    """
     if not results:
-        return False
-    returned_doc_ids = [str(item["doc_id"]) for item in results]
-    active_doc_ids = db.get_active_doc_ids(returned_doc_ids, db_path=db_path)
-    return any(doc_id not in active_doc_ids for doc_id in returned_doc_ids)
+        return False, False
+
+    keys = [(str(item["doc_id"]), int(item["chunk_index"])) for item in results]
+    canonical_map = db.get_canonical_chunks_map(keys, db_path=db_path)
+
+    has_missing = False
+    has_mismatch = False
+    for item in results:
+        key = (str(item["doc_id"]), int(item["chunk_index"]))
+        expected_id = vector_store.format_chunk_id(key[0], key[1])
+        if item.get("chunk_id") != expected_id:
+            has_mismatch = True
+            continue
+        canonical = canonical_map.get(key)
+        if canonical is None:
+            has_missing = True
+            continue
+        if (
+            item["title"] != canonical["title"]
+            or item["text"] != canonical["text"]
+            or item["start_char"] != canonical["start_char"]
+            or item["end_char"] != canonical["end_char"]
+        ):
+            has_mismatch = True
+
+    return has_missing, has_mismatch
 
 
 def search(
@@ -154,8 +180,14 @@ def search(
             persist_directory=persist_directory,
         )
 
-        # Guards against equal-count drift where a stale deleted chunk cancels a missing one.
-        if _results_have_stale_docs(results, db_path=db_path):
+        # Bounded canonical verification catches stale extra chunks on active docs,
+        # deleted/pending-delete docs under equal-count drift, and corrupted content/offsets.
+        has_missing, has_mismatch = _check_canonical_consistency(results, db_path=db_path)
+        if has_mismatch:
+            raise vector_store.VectorStoreError(
+                "Vector index inconsistency detected: retrieved chunk does not match canonical SQLite data."
+            )
+        if has_missing:
             db.sync_vector_index(
                 db_path=db_path,
                 persist_directory=persist_directory,
@@ -168,7 +200,10 @@ def search(
                 doc_id=doc_id,
                 persist_directory=persist_directory,
             )
-            if _results_have_stale_docs(results, db_path=db_path):
+            has_missing, has_mismatch = _check_canonical_consistency(
+                results, db_path=db_path
+            )
+            if has_missing or has_mismatch:
                 raise vector_store.VectorStoreError(
                     "Stale vector index entries detected; deletion recovery is incomplete."
                 )

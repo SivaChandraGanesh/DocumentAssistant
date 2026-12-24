@@ -251,3 +251,89 @@ def test_ask_abstention_filtering_validation_and_service_errors(
         assert client.post("/ask", json={"question": "What is supervised learning?"}).status_code == 503
 
         assert r_ml.status_code == 201
+
+
+def test_citation_edge_cases_duplicates_zero_and_abstention_with_invalid_ref() -> None:
+    chunks = [
+        {
+            "doc_id": "d1",
+            "title": "ml.txt",
+            "chunk_index": 0,
+            "text": "Supervised learning uses labeled data.",
+            "start_char": 0,
+            "end_char": 38,
+        }
+    ]
+
+    # Duplicate citations must produce a single unique source entry.
+    ok, _, sources = rag._validate_response(
+        "It uses labels [1], and trains on labels [1, 1].", chunks
+    )
+    assert ok is True
+    assert len(sources) == 1
+    assert sources[0]["number"] == 1
+
+    # Zero, mixed out-of-range, missing, and invalid citation inside abstention must fail.
+    for invalid_answer in (
+        "Claim with zero citation. [0]",
+        "Claim with mixed valid and invalid. [1, 99]",
+        "Factual claim with no citation at all.",
+        "I could not find the answer in the provided documents. [99]",
+    ):
+        ok_bad, _, sources_bad = rag._validate_response(invalid_answer, chunks)
+        assert ok_bad is False
+        assert sources_bad == []
+
+
+def test_unsupported_question_scenarios_and_cross_document_filter(
+    isolated_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with TestClient(app) as client:
+        client.post(
+            "/documents",
+            json={"title": "ml.txt", "text": "Supervised learning uses labeled data."},
+        )
+        sat_id = client.post(
+            "/documents",
+            json={
+                "title": "saturn.txt",
+                "text": "Saturn is a planet famous for its bright rings.",
+            },
+        ).json()["doc_id"]
+
+        # Nonexistent doc_id filter returns not-found without calling LLM.
+        def _no_llm(prompt: str) -> str:
+            raise AssertionError("LLM must not be called when doc_id does not exist")
+
+        monkeypatch.setattr(llm, "generate", _no_llm)
+        r_missing = client.post(
+            "/ask",
+            json={"question": "What is supervised learning?", "doc_id": "missing-id"},
+        )
+        assert r_missing.status_code == 200
+        assert r_missing.json() == {"answer": rag.NOT_FOUND_ANSWER, "sources": []}
+
+        # Cross-document filter: asking about ML while restricted to saturn.txt never sees ml.txt.
+        captured_prompts: list[str] = []
+
+        def _capture_abstain(prompt: str) -> str:
+            captured_prompts.append(prompt)
+            return rag.NOT_FOUND_ANSWER
+
+        monkeypatch.setattr(llm, "generate", _capture_abstain)
+        r_cross = client.post(
+            "/ask",
+            json={"question": "What is supervised learning?", "doc_id": sat_id},
+        )
+        assert r_cross.status_code == 200
+        assert r_cross.json() == {"answer": rag.NOT_FOUND_ANSWER, "sources": []}
+        assert "saturn.txt" in captured_prompts[-1]
+        assert "ml.txt" not in captured_prompts[-1]
+
+        # Related terminology without requested fact -> abstention returns empty sources.
+        r_related = client.post(
+            "/ask",
+            json={"question": "Who discovered supervised learning in 1957?"},
+        )
+        assert r_related.status_code == 200
+        assert r_related.json() == {"answer": rag.NOT_FOUND_ANSWER, "sources": []}

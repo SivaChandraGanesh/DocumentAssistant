@@ -142,6 +142,7 @@ def test_search_ranking_top_k_filtering_and_deterministic_tie_breaking(
     assert top3[2]["score"] == pytest.approx(0.6, abs=1e-5)
     for result in top3:
         assert set(result.keys()) == {
+            "chunk_id",
             "doc_id",
             "title",
             "chunk_index",
@@ -150,6 +151,7 @@ def test_search_ranking_top_k_filtering_and_deterministic_tie_breaking(
             "end_char",
             "score",
         }
+        assert result["chunk_id"] == f"{result['doc_id']}:{result['chunk_index']}"
 
     # k greater than total stored chunks returns all available chunks.
     all_results = search.search(
@@ -202,3 +204,112 @@ def test_search_validation_and_incompatible_collection_model_rejection(
     )
     with pytest.raises(vector_store.VectorStoreError, match="Incompatible collection embedding model"):
         search.search("some text", db_path=test_db, persist_directory=test_chroma)
+
+
+def test_stale_extra_chunk_on_active_doc_and_corrupted_chunk_content(
+    isolated_stores: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_db, test_chroma = isolated_stores
+    db.init_db(db_path=test_db, persist_directory=test_chroma)
+
+    vec = _unit_vec({0: 1.0})
+    db.save_document(
+        doc_id="doc-1",
+        title="Doc One",
+        text="canonical chunk text",
+        chunks=[
+            {"chunk_index": 0, "text": "canonical chunk text", "start_char": 0, "end_char": 20}
+        ],
+        db_path=test_db,
+    )
+    db.save_document(
+        doc_id="doc-2",
+        title="Doc Two",
+        text="second canonical text",
+        chunks=[
+            {"chunk_index": 0, "text": "second canonical text", "start_char": 0, "end_char": 21}
+        ],
+        db_path=test_db,
+    )
+    monkeypatch.setattr(
+        embeddings, "embed_texts", lambda texts, batch_size=32: [vec for _ in texts]
+    )
+    db.sync_vector_index(db_path=test_db, persist_directory=test_chroma)
+
+    # Case 1: Equal-count drift using a stale extra chunk index on an ACTIVE document (doc-1:9).
+    collection = vector_store.get_collection(persist_directory=test_chroma)
+    collection.delete(ids=["doc-2:0"])
+    collection.upsert(
+        ids=["doc-1:9"],
+        embeddings=[vec],
+        documents=["stale extra chunk on active doc"],
+        metadatas=[
+            {
+                "doc_id": "doc-1",
+                "chunk_index": 9,
+                "title": "Doc One",
+                "start_char": 0,
+                "end_char": 31,
+            }
+        ],
+    )
+    assert vector_store.get_indexed_count(persist_directory=test_chroma) == 2
+
+    results = search.search(
+        "canonical", k=5, db_path=test_db, persist_directory=test_chroma
+    )
+    assert vector_store.get_indexed_ids(persist_directory=test_chroma) == {"doc-1:0", "doc-2:0"}
+    assert {item["chunk_id"] for item in results} == {"doc-1:0", "doc-2:0"}
+
+    # Case 2: Same canonical ID (doc-1:0) with corrupted text in ChromaDB -> controlled error.
+    collection.upsert(
+        ids=["doc-1:0"],
+        embeddings=[vec],
+        documents=["TAMPERED text in chroma"],
+        metadatas=[
+            {
+                "doc_id": "doc-1",
+                "chunk_index": 0,
+                "title": "Doc One",
+                "start_char": 0,
+                "end_char": 20,
+            }
+        ],
+    )
+    with pytest.raises(vector_store.VectorStoreError, match="inconsistency"):
+        search.search("canonical", k=5, db_path=test_db, persist_directory=test_chroma)
+    # Canonical SQLite record must remain untouched.
+    assert db.get_document("doc-1", db_path=test_db)["text"] == "canonical chunk text"  # type: ignore[index]
+
+
+def test_query_chunks_rejects_mismatched_metadata_and_malformed_ids(
+    isolated_stores: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, test_chroma = isolated_stores
+    collection = vector_store.get_collection(persist_directory=test_chroma)
+    vec = _unit_vec({0: 1.0})
+    collection.upsert(
+        ids=["doc-1:0"],
+        embeddings=[vec],
+        documents=["valid text"],
+        metadatas=[
+            {
+                "doc_id": "doc-1",
+                "chunk_index": 0,
+                "title": "One",
+                "start_char": 0,
+                "end_char": 10,
+            }
+        ],
+    )
+
+    bad_responses = [
+        {"ids": [["doc-1:0"]], "documents": [["valid text"]], "metadatas": [[{"doc_id": "doc-2", "chunk_index": 0, "title": "One", "start_char": 0, "end_char": 10}]], "distances": [[0.0]]},
+        {"ids": [["doc-1:0"]], "documents": [["valid text"]], "metadatas": [[{"doc_id": "doc-1", "chunk_index": 5, "title": "One", "start_char": 0, "end_char": 10}]], "distances": [[0.0]]},
+        {"ids": [["doc-1:0"]], "documents": [["valid text"]], "metadatas": [[{"doc_id": "doc-1", "chunk_index": 0, "title": "One", "start_char": 10, "end_char": 5}]], "distances": [[0.0]]},
+        {"ids": [["doc-1:abc"]], "documents": [["valid text"]], "metadatas": [[{"doc_id": "doc-1", "chunk_index": 0, "title": "One", "start_char": 0, "end_char": 10}]], "distances": [[0.0]]},
+    ]
+    for fake_raw in bad_responses:
+        monkeypatch.setattr(collection, "query", lambda *args, _r=fake_raw, **kwargs: _r)
+        with pytest.raises(vector_store.VectorStoreError):
+            vector_store.query_chunks(vec, k=1, persist_directory=test_chroma)

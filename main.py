@@ -391,6 +391,7 @@ def ask_documents(payload: AskRequest) -> dict[str, object]:
             detail=str(exc),
         ) from exc
     except Exception as exc:
+        logger.exception("Unexpected error during question answering.")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Question answering failed due to an internal server error.",

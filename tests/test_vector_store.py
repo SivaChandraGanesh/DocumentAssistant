@@ -261,3 +261,25 @@ def test_legacy_underscore_chunk_ids_are_rejected(chroma_dir: Path) -> None:
 
     with pytest.raises(vector_store.VectorStoreError, match="legacy"):
         vector_store.get_collection()
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "legacy_0",
+        "doc:abc",
+        "doc:-1",
+        ":0",
+        "doc:",
+        "doc: 0",
+        "doc:\u00b2",
+    ],
+)
+def test_parse_chunk_id_rejects_malformed_ids(bad_id: str) -> None:
+    with pytest.raises(vector_store.VectorStoreError):
+        vector_store.parse_chunk_id(bad_id)
+
+
+def test_parse_chunk_id_accepts_valid_ids() -> None:
+    assert vector_store.parse_chunk_id("doc:0") == ("doc", 0)
+    assert vector_store.parse_chunk_id("my_doc:12") == ("my_doc", 12)
