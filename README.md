@@ -1,1 +1,199 @@
 # DocumentAssistant
+
+A beginner-friendly, fully local Retrieval-Augmented Generation (RAG) backend built with FastAPI, SQLite, Sentence Transformers, ChromaDB, and Ollama. Upload `.txt`, `.md`, or text-based `.pdf` documents, search semantically across chunks, and ask grounded questions with traceable source citations—without any paid API keys.
+
+## Features Implemented
+
+- **Health Check (`GET /health`)**: Service readiness endpoint.
+- **Document Ingestion (`POST /documents`, `POST /documents/upload`)**: Creates documents from JSON or validates `.txt`, `.md` (UTF-8), and text-based `.pdf` uploads up to `5 MB` via bounded async reads (`5 MB + 1`), extracts text, chunks, embeds, saves to SQLite, and indexes into ChromaDB.
+- **Authoritative SQLite Storage (`db.py`)**: Stores documents, canonical chunk text/offsets, `pending_delete`, and `chroma_indexed` flags in `data/documents.db` using native `sqlite3`, parameterized SQL (`?` placeholders), and `PRAGMA foreign_keys = ON` (`ON DELETE CASCADE`). **No embeddings are stored in SQLite.**
+- **Sliding-Window Chunking (`chunking.py`)**: Splits document text into overlapping chunks (default `1000` characters, `200` overlap, step `800`), preserving exact `start_char` and `end_char` offsets and stopping immediately when a chunk reaches the end of the document (no redundant trailing chunk).
+- **Local CPU Embeddings (`embeddings.py`)**: Lazily caches `sentence-transformers/all-MiniLM-L6-v2` (384-dimensional normalized vectors) on CPU with batch size `32`.
+- **Persistent ChromaDB Vector Index (`vector_store.py`)**: Sole vector store and semantic retrieval engine; stores deterministic IDs (`{doc_id}:{chunk_index}`), chunk text, 384-D vectors, and metadata (`doc_id`, `chunk_index`, `title`, `start_char`, `end_char`) in one persistent `chunks` collection (`data/chroma`, cosine distance).
+- **Document Deletion (`DELETE /documents/{doc_id}`)**: Uses a durable `pending_delete` flag in SQLite, deletes matching ChromaDB chunks (`collection.delete(where={"doc_id": doc_id})`), verifies none remain, and then removes the SQLite chunks and document record atomically (`204 No Content`, `404`, or `503` on incomplete deletion).
+- **Semantic Search (`search.py` / `POST /search`)**: Queries ChromaDB for top-`k` relevant chunks globally or restricted to one `doc_id` via metadata filtering, returns `chunk_id` (`doc_id:chunk_index`), and validates returned chunks against canonical SQLite rows to exclude deleted, stale, or mismatched entries.
+- **RAG Question Answering (`rag.py`, `llm.py` / `POST /ask`)**: Retrieves top-`5` chunks, deduplicates redundant overlapping passages, constructs a numbered prompt with grounding and prompt-injection rules, calls local Ollama (`qwen2.5:1.5b`, `temperature=0.0`), validates structural inline `[n]` citation references (with one bounded retry), and returns source metadata derived from the retrieved chunks.
+- **Cross-Store Recovery (`db.py`)**: Initializes tables cleanly on startup, finishes any durable pending deletions, removes stale ChromaDB entries, and rebuilds missing ChromaDB vectors locally by re-embedding canonical SQLite chunk text (`all-MiniLM-L6-v2`).
+
+## System Architecture
+
+```text
+DocumentAssistant/
+├── main.py          # FastAPI app, lifespan sync/recovery, endpoints, HTTP error mapping
+├── extract.py       # .txt / .md UTF-8 decoding and pypdf multi-page PDF text extraction
+├── chunking.py      # Deterministic sliding-window character chunker (size=1000, overlap=200)
+├── embeddings.py    # Lazy-loaded CPU SentenceTransformer (all-MiniLM-L6-v2, 384-D)
+├── db.py            # Canonical SQLite store (documents, chunks, pending_delete, chroma_indexed; no vectors)
+├── vector_store.py  # Persistent ChromaDB vector store ('chunks', cosine, doc_id:chunk_index IDs)
+├── search.py        # ChromaDB semantic retrieval + optional doc_id filter + cosine math helper
+├── llm.py           # Local Ollama HTTP client (/api/generate, temperature=0.0, timeouts)
+├── rag.py           # Numbered grounding prompt, overlap dedup, citation validation, answer()
+└── tests/           # Pytest unit and integration suites
+```
+
+## Technology Stack
+
+- **Language**: Python 3.11+
+- **API & Validation**: FastAPI, Uvicorn, Pydantic, `python-multipart`
+- **Extraction**: `pypdf`
+- **Storage & Vector DB**: Built-in `sqlite3`, `chromadb`
+- **Embeddings & Math**: `sentence-transformers` (`all-MiniLM-L6-v2`), PyTorch (CPU), NumPy
+- **Local LLM Runtime**: Ollama (`qwen2.5:1.5b` default)
+- **Testing**: Pytest, `httpx` (`TestClient`)
+
+## Installation & Execution (Windows PowerShell)
+
+1. Clone the repository and enter the folder:
+
+```powershell
+git clone https://github.com/SivaChandraGanesh/DocumentAssistant.git
+cd DocumentAssistant
+```
+
+2. Create and activate the virtual environment:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+```
+
+If PowerShell blocks script execution, invoke `.\.venv\Scripts\python.exe` directly.
+
+3. Install Python dependencies (install CPU PyTorch first to avoid unused CUDA binaries):
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+```
+
+4. **Embedding Model Setup**: `sentence-transformers/all-MiniLM-L6-v2` (384-D, ~90 MB) downloads automatically on first use into `%USERPROFILE%\.cache\huggingface\hub` (outside the Git repository).
+
+5. **Ollama LLM Setup (Zero-Cost Local-Only Guarantee)**:
+
+This project strictly uses free local CPU inference via Ollama—**no paid APIs (OpenAI, Anthropic, Gemini), no API keys, no billing accounts, and no external provider fallback**.
+
+```powershell
+winget install --id Ollama.Ollama -e
+[Environment]::SetEnvironmentVariable("OLLAMA_NO_CLOUD", "1", "User")
+ollama pull qwen2.5:1.5b
+ollama serve
+```
+
+You can also disable Ollama cloud features permanently in `%USERPROFILE%\.ollama\server.json`:
+
+```json
+{"disable_ollama_cloud": true}
+```
+
+Restart Ollama after applying `OLLAMA_NO_CLOUD=1` or updating `server.json` so its server log reports `Ollama cloud disabled: true`.
+
+In addition, `llm.py` enforces strict local-only safeguards:
+- Only approved loopback hosts (`127.0.0.1`, `localhost`, `::1`) are allowed in `OLLAMA_BASE_URL` (embedded credentials, paths, queries, fragments, and external hosts are rejected).
+- HTTP proxies (`ProxyHandler({})`) and HTTP redirects (`_NoRedirectHandler`) are completely disabled.
+- Cloud/remote Ollama model tags (such as `*:cloud` or `*-cloud`) are rejected.
+
+6. **Environment Variable Configuration**: Copy `.env.example` to `.env` (or export variables in your shell). Never commit `.env` or real credentials.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Local loopback Ollama HTTP API base URL |
+| `OLLAMA_MODEL` | `qwen2.5:1.5b` | Local Ollama model identifier (cloud tags blocked) |
+| `OLLAMA_TIMEOUT_SECONDS` | `120` | Request timeout for LLM generation |
+| `OLLAMA_NO_CLOUD` | `1` (set on Ollama service) | Disables Ollama cloud features (remote inference & web search) |
+| `DOCUMENT_ASSISTANT_DB_PATH` | `data/documents.db` | Optional SQLite database file override |
+| `DOCUMENT_ASSISTANT_CHROMA_DIR` | `data/chroma` | Optional ChromaDB storage directory override |
+
+7. **Run the Server**:
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000
+```
+
+- API base URL: `http://127.0.0.1:8000`
+- Swagger UI: `http://127.0.0.1:8000/docs`
+
+## Complete API Endpoints
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/health` | Returns `{"status": "ok"}` |
+| `POST` | `/documents` | Creates, chunks, embeds, stores in SQLite, and indexes in ChromaDB (`201`) |
+| `POST` | `/documents/upload` | Uploads `.txt`/`.md`/`.pdf` (`<= 5 MB`), extracts, chunks, embeds, stores, and indexes (`201`) |
+| `GET` | `/documents` | Lists metadata (`doc_id`, `title`, `created_at`) newest-first without full text (`200`) |
+| `GET` | `/documents/{doc_id}` | Returns `doc_id`, `title`, and full `text` (`200` or `404`) |
+| `GET` | `/documents/{doc_id}/chunks` | Returns ordered chunks (`chunk_index`, `text`, `start_char`, `end_char`) (`200` or `404`) |
+| `DELETE` | `/documents/{doc_id}` | Deletes a document from ChromaDB and SQLite with pending-delete recovery (`204`, `404`, or `503`) |
+| `POST` | `/search` | Semantic ChromaDB search across all docs or filtered by optional `doc_id` (`200`, `422`, `503`) |
+| `POST` | `/ask` | Grounded RAG question answering with verifiable source citations (`200`, `422`, `502`, `503`) |
+
+### Example Upload Request
+
+```powershell
+curl.exe -X POST "http://127.0.0.1:8000/documents/upload" -F "file=@machine_learning.txt"
+```
+
+### Example Semantic Search Request
+
+```json
+{
+  "question": "How do computers learn patterns from training data?",
+  "k": 3,
+  "doc_id": "optional-document-id"
+}
+```
+
+### Example Question-Answering Request & Citation Response (`POST /ask`)
+
+Request:
+
+```json
+{
+  "question": "What is supervised learning?",
+  "doc_id": "optional-document-id"
+}
+```
+
+Illustrative response (`200 OK`):
+
+```json
+{
+  "answer": "Supervised learning uses labeled examples and iteratively adjusts weights to minimize prediction errors. [1]",
+  "sources": [
+    {
+      "number": 1,
+      "doc_id": "actual-document-id",
+      "title": "machine_learning.txt",
+      "chunk_index": 0,
+      "snippet": "Machine learning is a core branch of artificial intelligence where computers learn statistical patte"
+    }
+  ]
+}
+```
+
+When no supporting chunks exist or the retrieved context does not answer the question, `/ask` returns an explicit not-found message with `"sources": []`.
+
+## Automated Testing
+
+Run the complete Pytest suite (uses isolated SQLite & ChromaDB directories and controlled mocks for embeddings and LLM calls):
+
+```powershell
+.\.venv\Scripts\pytest.exe -v
+```
+
+## Consistency, Limitations, and RAG Failure Modes
+
+- **SQLite / ChromaDB consistency & deletion recovery**: SQLite and ChromaDB do not share one atomic transaction.
+  - **Ingestion**: SQLite stores canonical document and chunk text (no embeddings) with `chroma_indexed = 0`; ChromaDB stores embeddings with ID `doc_id:chunk_index` and marks `chroma_indexed = 1`. Outages return `HTTP 503` without losing SQLite text. If `data/chroma` is deleted or out of sync, startup/search reconciliation removes stale IDs and re-embeds only missing active chunks locally via `all-MiniLM-L6-v2` (no paid API required).
+  - **Deletion**: `DELETE /documents/{doc_id}` records `pending_delete = 1` in SQLite first (immediately hiding the document from reads, search, and RAG), calls `collection.delete(where={"doc_id": doc_id})`, verifies zero ChromaDB entries remain, and then removes the SQLite chunks and document row (`HTTP 204`). Failures return `HTTP 503` and retain `pending_delete = 1` so retries and restarts finish cleanup without resurrecting deleted data.
+  - **Single-process concurrency limitation**: A process-level `threading.RLock` (`db.storage_lock`) coordinates SQLite/ChromaDB mutations and search checks without being held across `await` boundaries or slow LLM calls (`llm.generate`). An `/ask` request already past retrieval before a deletion begins may finish generating from its prior snapshot; any `/search` or `/ask` started after a successful deletion excludes the deleted document. Process-level locking does **not** coordinate multiple worker processes or distributed deployments.
+- **Legacy schemas & ChromaDB IDs**: Startup inspects SQLite table columns and ChromaDB chunk IDs and fails loudly (`SchemaCompatibilityError` / `VectorStoreError`) without modifying existing data if an older schema (e.g., missing `pending_delete` or containing SQLite embedding columns) or non-canonical/malformed chunk IDs (e.g., `doc_id_0`) are found.
+- **No universal relevance threshold**: `POST /search` and `POST /ask` rank candidates by cosine similarity without an arbitrary global cutoff, because cosine scores vary by model, phrasing, and topic. For retrieved passages that lack the requested fact, `POST /ask` relies on prompt grounding and abstention rather than deterministic factual verification; citation validation verifies structural `[n]` reference validity, not clause-level entailment.
+- **PDF & model limitations**: Only text-based PDFs are supported (no OCR for scanned/encrypted PDFs). `all-MiniLM-L6-v2` truncates inputs exceeding `256` wordpiece tokens. Cosine similarity ranks candidates but is not a calibrated probability of factual correctness.
+- **Possible RAG failure modes**:
+  - **Relevant information not retrieved**: Semantic search misses the best passage due to phrasing mismatch or vocabulary gaps.
+  - **Information split across chunks**: An answer spanning chunk boundaries may lack complete context in a single chunk.
+  - **Incorrect or outdated document content**: Grounded RAG faithfully reflects errors present in uploaded source files.
+  - **LLM ignoring supplied context**: Small local models can occasionally rely on pretraining memory instead of `<SOURCES>`.
+  - **Unsupported or incorrect citations**: Models may omit `[n]` tags or cite out-of-range numbers (`rag.py` mitigates this with validation + one retry + `HTTP 502` on persistent failure).
+  - **Model context limitations**: Very large multi-document questions can exceed the `MAX_CONTEXT_CHARS` (`6000`) prompt budget or model context window.
